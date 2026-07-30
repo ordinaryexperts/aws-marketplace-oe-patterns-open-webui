@@ -1,5 +1,23 @@
 # Unreleased
 
+# 1.2.0
+
+* Upgrading to Open WebUI 0.11.0 (from 0.10.2)
+  * This release includes security and access-control fixes upstream recommends applying to production deployments at your earliest convenience
+  * Redesigned interface: narrower conversation columns, refined typography, improved spacing, reorganized settings
+  * Sub-agents: models can delegate tasks to background helper agents via new ENABLE_SUBAGENTS configuration
+  * Folder pages: dedicated paginated, sortable chat views per folder
+  * Chat timers: assistants can schedule prompts to reappear after a delay or at a specific time
+  * Enhanced notifications: new webhook destinations with per-event filtering
+  * Chat variables: system prompts can declare input fields users fill in per-conversation
+  * LDAP group sync: map LDAP groups to Open WebUI groups with automatic synchronization
+  * Shared folder collaboration: users with access can use shared folder files/system prompts in conversations
+  * Chat previews: hover a sidebar chat for a compact message preview
+  * Keyboard customization: most shortcuts are now rebindable with conflict detection
+  * Accessibility improvements: keyboard navigation and screen reader support
+  * Performance optimizations: fewer database queries, faster knowledge base operations, optimized Redis handling
+* No breaking changes or database migrations required; Python runtime requirement unchanged (>=3.11, <3.13)
+
 # 1.1.0
 
 * Upgrading to Open WebUI 0.10.2 (from 0.6.36)
