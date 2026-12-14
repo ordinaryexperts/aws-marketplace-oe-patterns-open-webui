@@ -1,5 +1,12 @@
 # Unreleased
 
+* Upgrading to Open WebUI 0.14.0 (from 0.11.0)
+  * 0.12.0, 0.13.0 and 0.14.0 each include security fixes that upstream strongly recommends applying as soon as possible
+  * 0.13.0 includes database schema changes, applied automatically at startup; back up the data volume before updating the stack
+  * The dependency set still resolves together with vLLM 0.20.0 in the shared venv (FastAPI 0.136 -> 0.163; transformers, pydantic and torch unchanged)
+* Upgrade oe-patterns-cdk-common 4.5.2 -> 4.7.0 (no change to this stack's resources; this pattern has no Aurora database)
+* devenv 2.8.6 -> 2.8.7
+* Bump versioned AMI parameter to `AsgAmiIdv130`
 * Added optional `HfTokenParameterArn` parameter (SSM SecureString ARN holding a Hugging Face access token) so private or gated models can be loaded. The token is written to a root-only env file read solely by the vLLM systemd unit; it is never logged. The parameter ARN is validated at submit time.
 * Added `InstanceRoleArn` stack output (the EC2 instance role), for cross-account trust policies.
 * vLLM tool-calling parser: any model name containing `qwen3` (e.g. a fine-tuned `org/my-qwen3-8b` via ModelOverride) now gets the hermes parser, matching `Qwen/*`.
