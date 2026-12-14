@@ -27,8 +27,8 @@ else:
     except:
         template_version = "CICD"
 
-AMI_ID="ami-04c55bbc56b4ff1c2" # ordinary-experts-patterns-open-webui-1.2.0-20260729-1039
-NEXT_RELEASE_PREFIX="v120"
+AMI_ID="ami-07e0f1463bb364c94" # ordinary-experts-patterns-open-webui-1.3.0-20261214-0327 (dev AMI)
+NEXT_RELEASE_PREFIX="v130"
 
 class OpenWebuiStack(Stack):
 
@@ -47,6 +47,15 @@ class OpenWebuiStack(Stack):
             "CustomVllmConfigParameterArn",
             default="",
             description="Optional: ARN of SSM Parameter Store Secure String containing custom config for VLLM."
+        )
+
+        self.hf_token_parameter_arn_param = CfnParameter(
+            self,
+            "HfTokenParameterArn",
+            default="",
+            description="Optional: ARN of SSM Parameter Store Secure String containing a Hugging Face access token. Required for private or gated models (e.g. meta-llama/*, google/gemma-*). The token is only exposed to the vLLM process.",
+            allowed_pattern=r"^(arn:aws[a-z0-9-]*:ssm:[a-z0-9-]+:\d{12}:parameter/[A-Za-z0-9_.\-/]+)?$",
+            constraint_description="Must be empty or an SSM parameter ARN (arn:aws:ssm:<region>:<account>:parameter/<name>), where <name> contains only letters, numbers, and the characters _ . - /."
         )
 
         self.model_param = CfnParameter(
@@ -90,6 +99,12 @@ class OpenWebuiStack(Stack):
             expression=Fn.condition_not(Fn.condition_equals(self.custom_vllm_config_parameter_arn_param.value, ""))
         )
 
+        self.hf_token_parameter_arn_condition = CfnCondition(
+            self,
+            "HfTokenParameterArnCondition",
+            expression=Fn.condition_not(Fn.condition_equals(self.hf_token_parameter_arn_param.value, ""))
+        )
+
         # vpc
         vpc = Vpc(
             self,
@@ -123,12 +138,59 @@ class OpenWebuiStack(Stack):
             policy_name="AllowReadSecret"
         )
 
+        # Only apply the Open WebUI config policy if the parameter ARN is provided
+        asg_read_open_webui_config_policy = Fn.condition_if(
+            self.custom_open_webui_config_parameter_arn_condition.logical_id,
+            {
+                "PolicyDocument": aws_iam.PolicyDocument(statements=[
+                    aws_iam.PolicyStatement(
+                        effect=aws_iam.Effect.ALLOW,
+                        actions=["ssm:GetParameter"],
+                        resources=[self.custom_open_webui_config_parameter_arn_param.value_as_string])]),
+                "PolicyName": "AllowReadOpenWebuiConfigParameter",
+            },
+            Aws.NO_VALUE,
+        )
+
+        # Only apply the vLLM config policy if the parameter ARN is provided
+        asg_read_vllm_config_policy = Fn.condition_if(
+            self.custom_vllm_config_parameter_arn_condition.logical_id,
+            {
+                "PolicyDocument": aws_iam.PolicyDocument(statements=[
+                    aws_iam.PolicyStatement(
+                        effect=aws_iam.Effect.ALLOW,
+                        actions=["ssm:GetParameter"],
+                        resources=[self.custom_vllm_config_parameter_arn_param.value_as_string])]),
+                "PolicyName": "AllowReadVllmConfigParameter",
+            },
+            Aws.NO_VALUE,
+        )
+
+        # Only apply the Hugging Face token policy if the parameter ARN is provided
+        asg_read_hf_token_policy = Fn.condition_if(
+            self.hf_token_parameter_arn_condition.logical_id,
+            {
+                "PolicyDocument": aws_iam.PolicyDocument(statements=[
+                    aws_iam.PolicyStatement(
+                        effect=aws_iam.Effect.ALLOW,
+                        actions=["ssm:GetParameter"],
+                        resources=[self.hf_token_parameter_arn_param.value_as_string])]),
+                "PolicyName": "AllowReadHfTokenParameter",
+            },
+            Aws.NO_VALUE,
+        )
+
         with open("open_webui/user_data.sh") as f:
             user_data = f.read()
         asg = Asg(
             self,
             "Asg",
-            additional_iam_role_policies=[asg_read_secret_policy],
+            additional_iam_role_policies=[
+                asg_read_secret_policy,
+                asg_read_open_webui_config_policy,
+                asg_read_vllm_config_policy,
+                asg_read_hf_token_policy
+            ],
             allowed_instance_types = [
                 "g6.xlarge",
                 "g6.2xlarge",
@@ -155,6 +217,7 @@ class OpenWebuiStack(Stack):
             user_data_variables={
                 "CustomOpenWebuiConfigParameterArn": self.custom_open_webui_config_parameter_arn_param.value_as_string,
                 "CustomVllmConfigParameterArn": self.custom_vllm_config_parameter_arn_param.value_as_string,
+                "HfTokenParameterArn": self.hf_token_parameter_arn_param.value_as_string,
                 "HostedZoneName": dns.route_53_hosted_zone_name_param.value_as_string,
                 "Hostname": dns.hostname(),
                 "InstanceSecretName": Aws.STACK_NAME + "/instance/credentials",
@@ -168,59 +231,6 @@ class OpenWebuiStack(Stack):
                 "SecretArn": secret.secret_arn()
             },
             vpc = vpc
-        )
-
-        # Update IAM policies via overrides to make them conditional
-        # Only apply the Open WebUI config policy if the parameter ARN is provided
-        asg.iam_instance_role.add_property_override(
-            "Policies.5",
-            {
-                "Fn::If": [
-                    "CustomOpenWebuiConfigParameterArnCondition",
-                    {
-                        "PolicyDocument": {
-                            "Statement": [
-                                {
-                                    "Action": "ssm:GetParameter",
-                                    "Effect": "Allow",
-                                    "Resource": {
-                                        "Ref": "CustomOpenWebuiConfigParameterArn"
-                                    }
-                                }
-                            ],
-                            "Version": "2012-10-17"
-                        },
-                        "PolicyName": "AllowReadOpenWebuiConfigParameter"
-                    },
-                    { "Ref": "AWS::NoValue" }
-                ]
-            }
-        )
-
-        # Only apply the vLLM config policy if the parameter ARN is provided
-        asg.iam_instance_role.add_property_override(
-            "Policies.6",
-            {
-                "Fn::If": [
-                    "CustomVllmConfigParameterArnCondition",
-                    {
-                        "PolicyDocument": {
-                            "Statement": [
-                                {
-                                    "Action": "ssm:GetParameter",
-                                    "Effect": "Allow",
-                                    "Resource": {
-                                        "Ref": "CustomVllmConfigParameterArn"
-                                    }
-                                }
-                            ],
-                            "Version": "2012-10-17"
-                        },
-                        "PolicyName": "AllowReadVllmConfigParameter"
-                    },
-                    { "Ref": "AWS::NoValue" }
-                ]
-            }
         )
 
         alb = Alb(
@@ -287,6 +297,13 @@ class OpenWebuiStack(Stack):
             )
         )
 
+        CfnOutput(
+            self,
+            "InstanceRoleArn",
+            description="IAM role ARN of the EC2 instance. Use as the trusted principal when granting this deployment read access to another AWS account.",
+            value=asg.iam_instance_role.attr_arn
+        )
+
         parameter_groups = [
             {
                 "Label": {
@@ -304,7 +321,8 @@ class OpenWebuiStack(Stack):
                 },
                 "Parameters": [
                     self.custom_open_webui_config_parameter_arn_param.logical_id,
-                    self.custom_vllm_config_parameter_arn_param.logical_id
+                    self.custom_vllm_config_parameter_arn_param.logical_id,
+                    self.hf_token_parameter_arn_param.logical_id
                 ]
             }
         ]
@@ -333,6 +351,9 @@ class OpenWebuiStack(Stack):
                     },
                     self.custom_vllm_config_parameter_arn_param.logical_id: {
                         "default": "Custom vLLM Config SSM Parameter ARN"
+                    },
+                    self.hf_token_parameter_arn_param.logical_id: {
+                        "default": "Hugging Face Token SSM Parameter ARN"
                     },
                     **alb.metadata_parameter_labels(),
                     **asg.metadata_parameter_labels(),

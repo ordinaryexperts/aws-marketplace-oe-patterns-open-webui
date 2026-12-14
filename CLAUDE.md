@@ -114,6 +114,7 @@ The stack uses CloudFormation parameters extensively (see `CfnParameter` calls i
 - `ModelOverride` - Custom model name in Hugging Face format to override the dropdown
 - `CustomOpenWebuiConfigParameterArn` - Optional SSM Parameter ARN for custom Open WebUI config
 - `CustomVllmConfigParameterArn` - Optional SSM Parameter ARN for custom vLLM config
+- `HfTokenParameterArn` - Optional SSM SecureString Parameter ARN holding a Hugging Face access token, for private/gated models (e.g. `meta-llama/*`, `google/gemma-*`); read at boot into a root-only env file consumed only by the vLLM systemd unit
 - `DnsHostname` / `DnsRoute53HostedZoneName` - DNS configuration
 - `AlbCertificateArn` - ACM certificate for HTTPS
 - `AlbIngressCidr` - IP ranges allowed to access the site
@@ -153,6 +154,12 @@ nginx proxies HTTPS traffic from the ALB to Open WebUI.
 ### Singleton Pattern
 The ASG is configured as a singleton (`singleton=True`), meaning it maintains exactly one instance. This simplifies the architecture but means the service is not highly available during instance replacements.
 
+### Tool-Call Parser Matching
+The `case` statement in `user_data.sh` that selects vLLM's `--tool-call-parser` matches `Qwen/*` as well as any model name containing `qwen3` (pattern `*[Qq]wen3*`), so a fine-tuned model like `org/my-qwen3-8b` supplied via `ModelOverride` still gets the `hermes` parser.
+
+### Conditional SSM-Read IAM Policies
+The three conditional IAM policies that let the instance role read optional SSM parameters (`CustomOpenWebuiConfigParameterArn`, `CustomVllmConfigParameterArn`, `HfTokenParameterArn`) are passed into the `Asg` construct via `additional_iam_role_policies` as `Fn.condition_if(...)` (`Fn::If`) entries, rather than applied afterward as positional `Policies.N` property overrides on the synthesized role.
+
 ### Health Checks
 - ALB health check: `/elb-check` endpoint (returns 200 OK)
 - Instance readiness: User data script waits for both Open WebUI and vLLM to respond before signaling success
@@ -166,9 +173,9 @@ The ASG is configured as a singleton (`singleton=True`), meaning it maintains ex
 
 ### Python CDK Dependencies
 Defined in `cdk/requirements.txt`:
-- `aws-cdk-lib==2.120.0`
+- `aws-cdk-lib==2.225.0`
 - `constructs>=10.0.0,<11.0.0`
-- `oe-patterns-cdk-common@4.2.4` (from GitHub, contains reusable constructs)
+- `oe-patterns-cdk-common@4.5.2` (from GitHub, contains reusable constructs)
 
 ### Docker Base Image
 The devenv service builds from `ordinaryexperts/aws-marketplace-patterns-devenv` (version specified in Dockerfile), which contains CDK, Python, AWS CLI, and other tools.

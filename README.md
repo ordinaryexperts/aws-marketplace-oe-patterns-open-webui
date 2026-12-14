@@ -35,7 +35,7 @@ The dropdown in the CFN `Model` parameter offers seven curated models. Each is t
 | `nvidia/OpenReasoning-Nemotron-32B` | g6e.4xlarge (96 GB) | NVIDIA Open Model | 32B reasoning model, 131K context. |
 | `zai-org/GLM-4-9B-0414` | g6e.xlarge / g6.2xlarge (48 GB) | MIT | 9B general-purpose, 32K context. No baked-in tool-call parser yet, so tool calling is off by default. |
 
-Custom Hugging Face models can be loaded via the `ModelOverride` parameter — see CloudFormation parameter description.
+Custom Hugging Face models can be loaded via the `ModelOverride` parameter — see CloudFormation parameter description. Private or gated models also need `HfTokenParameterArn` (see Custom Configuration).
 
 To see the model currently loaded:
 
@@ -132,6 +132,7 @@ Any tool that supports an OpenAI-compatible base URL works the same way. Set bas
 | `prompt contains at least N input tokens, total exceeds max_model_len` | Tool's system prompt + tool definitions are too large for the model context | Increase `max-model-len` via SSM custom config (see "Custom Configuration") or pick a smaller agent profile. |
 | `auto tool choice requires --enable-auto-tool-choice and --tool-call-parser` | vLLM started without tool-call flags | This pattern bakes them in by default. If you've overridden `CustomVllmConfigParameterArn`, ensure it includes the tool-call args or uses an empty value. |
 | Slow first response | Model loading from NVMe + CUDA graph capture | Normal — takes 1–3 min after instance boot. Subsequent requests are fast. |
+| Stack creation fails; `/var/log/vllm.log` shows 401/403 or GatedRepoError for the model | The Hugging Face token could not be read at boot | Check `cloud-init-output.log` for the `ERROR: could not read a Hugging Face token` line and see the note under Custom Configuration (parameter must be in the stack's account and region; customer-managed KMS keys need kms:Decrypt on the role shown in the `InstanceRoleArn` output). |
 
 ## API Documentation
 
@@ -209,13 +210,15 @@ The deployment supports both G6 (NVIDIA L4) and G6e (NVIDIA L40S) instance famil
 
 You can customize both vLLM and Open WebUI settings by providing configuration via AWS Systems Manager Parameter Store. The CFN parameters `CustomVllmConfigParameterArn` and `CustomOpenWebuiConfigParameterArn` accept SSM Parameter ARNs whose values are appended to the vLLM command line / exported as Open WebUI env vars at boot.
 
+> **Note:** This applies to all three SSM-ARN parameters (`CustomVllmConfigParameterArn`, `CustomOpenWebuiConfigParameterArn`, and `HfTokenParameterArn`): the parameter must live in the same AWS account and region as the stack, and a SecureString encrypted with a customer-managed KMS key requires a `kms:Decrypt` grant for the instance role (the default `aws/ssm` key works out of the box) — that role is the one shown in the `InstanceRoleArn` stack output.
+
 ### Built-in vLLM defaults
 
 To make a fresh deploy work for OpenAI-compatible coding agents out of the box, the pattern bakes the following flags into `start-vllm.sh` based on the selected model:
 
 | Model family | Tool-call parser | `--max-model-len` |
 |---|---|---|
-| `Qwen/*`, `nvidia/OpenReasoning-Nemotron-*` | `hermes` | 32768 |
+| `Qwen/*`, any name containing `qwen3`, `nvidia/OpenReasoning-Nemotron-*` | `hermes` | 32768 |
 | `microsoft/Phi-4-mini-*` | `phi4_mini_json` | 32768 |
 | `openai/gpt-oss-*` | `gpt_oss` | 32768 |
 | `microsoft/phi-4` | (none) | 16384 |
@@ -224,6 +227,10 @@ To make a fresh deploy work for OpenAI-compatible coding agents out of the box, 
 All models also get `--kv-cache-dtype fp8` so the agent's tool-definition system prompt (typically 10–15K tokens) fits alongside a usable output budget on a 24 GB GPU.
 
 If you set `CustomVllmConfigParameterArn`, your value is **appended** to the command, so any flag you provide overrides the baked-in default.
+
+### Hugging Face Token (Private / Gated Models)
+
+- **Hugging Face Token SSM Parameter ARN** (`HfTokenParameterArn`, optional): ARN of an SSM SecureString containing a Hugging Face access token. Needed for private or gated models such as `meta-llama/*` or `google/gemma-*`. Create it with `aws ssm put-parameter --name /my/hf-token --type SecureString --value hf_xxx --region <stack region>`. The token is exposed only to the vLLM process and never logged. To rotate the token, update the SSM value and then change `AsgReprovisionString` (or otherwise replace the instance): user data reads the token only at instance launch.
 
 ### Creating Configuration Parameters
 
