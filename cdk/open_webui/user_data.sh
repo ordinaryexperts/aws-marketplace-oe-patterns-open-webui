@@ -98,12 +98,28 @@ fi
 CUSTOM_VLLM_ARGS=""
 if [[ "${CustomVllmConfigParameterArn}" != "" ]]; then
     echo "Fetching custom vLLM config from ${CustomVllmConfigParameterArn}..."
-    CUSTOM_VLLM_ARGS=$(aws ssm get-parameter --name "${CustomVllmConfigParameterArn}" --with-decryption --output text --query Parameter.Value)
+    CUSTOM_VLLM_ARGS=$(aws ssm get-parameter --region ${AWS::Region} --name "${CustomVllmConfigParameterArn}" --with-decryption --output text --query Parameter.Value)
     echo "Custom vLLM args: $CUSTOM_VLLM_ARGS"
 fi
 
+# Hugging Face token (private or gated models). Fetched from SSM at boot and written to a
+# root-only env file that only the vllm systemd unit reads. Never echoed to logs.
+# Do not enable `set -x` anywhere in this script: it would trace the token into cloud-init-output.log.
+rm -f /root/vllm.env
+if [[ "${HfTokenParameterArn}" != "" ]]; then
+    echo "Fetching Hugging Face token from ${HfTokenParameterArn}..."
+    if HF_TOKEN_VALUE=$(aws ssm get-parameter --region ${AWS::Region} --name "${HfTokenParameterArn}" --with-decryption --output text --query Parameter.Value) \
+       && [[ -n "$HF_TOKEN_VALUE" ]]; then
+        ( umask 077; printf 'HF_TOKEN=%s\n' "$HF_TOKEN_VALUE" > /root/vllm.env )
+        echo "Hugging Face token configured for vLLM"
+    else
+        echo "ERROR: could not read a Hugging Face token from ${HfTokenParameterArn} (the parameter must exist in ${AWS::Region}; a SecureString encrypted with a customer-managed KMS key needs kms:Decrypt on the instance role)"
+    fi
+    unset HF_TOKEN_VALUE
+fi
+
 # Tool-calling parser is model-specific. Default per model family:
-#   Qwen / nvidia/OpenReasoning-Nemotron-* -> hermes
+#   Qwen / any *qwen3* name / nvidia/OpenReasoning-Nemotron-* -> hermes
 #   microsoft/Phi-4-mini-*                 -> phi4_mini_json
 #   openai/gpt-oss-*                       -> gpt_oss
 #   microsoft/phi-4 (full)                 -> no built-in parser; tool calling disabled
@@ -112,7 +128,7 @@ fi
 #                                             calling disabled pending validation
 # Users can still override via CustomVllmConfigParameterArn (CUSTOM_VLLM_ARGS is appended last).
 case "${ModelName}" in
-    Qwen/*|nvidia/OpenReasoning-Nemotron-*)
+    Qwen/*|*[Qq]wen3*|nvidia/OpenReasoning-Nemotron-*)
         TOOL_CALL_ARGS="--enable-auto-tool-choice --tool-call-parser hermes"
         ;;
     microsoft/Phi-4-mini-*)
@@ -176,6 +192,7 @@ RestartSec=3
 StandardOutput=append:/var/log/vllm.log
 StandardError=append:/var/log/vllm.log
 Environment="PATH=/opt/open-webui-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EnvironmentFile=-/root/vllm.env
 
 [Install]
 WantedBy=multi-user.target

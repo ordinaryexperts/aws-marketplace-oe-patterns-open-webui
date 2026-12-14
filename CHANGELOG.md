@@ -1,5 +1,11 @@
 # Unreleased
 
+* Added optional `HfTokenParameterArn` parameter (SSM SecureString ARN holding a Hugging Face access token) so private or gated models can be loaded. The token is written to a root-only env file read solely by the vLLM systemd unit; it is never logged. The parameter ARN is validated at submit time.
+* Added `InstanceRoleArn` stack output (the EC2 instance role), for cross-account trust policies.
+* vLLM tool-calling parser: any model name containing `qwen3` (e.g. a fine-tuned `org/my-qwen3-8b` via ModelOverride) now gets the hermes parser, matching `Qwen/*`.
+* Custom vLLM config SSM lookup now passes `--region` explicitly, like the Open WebUI config lookup.
+* Internal: conditional IAM policies for the SSM config parameters are attached via the Asg construct's `additional_iam_role_policies` instead of positional `Policies.N` overrides (no template change).
+
 # 1.2.0
 
 * Upgrading to Open WebUI 0.11.0 (from 0.10.2)
