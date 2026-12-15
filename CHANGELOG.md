@@ -1,5 +1,7 @@
 # Unreleased
 
+# 1.3.0
+
 * Upgrading to Open WebUI 0.14.0 (from 0.11.0)
   * 0.12.0, 0.13.0 and 0.14.0 each include security fixes that upstream strongly recommends applying as soon as possible
   * 0.13.0 includes database schema changes, applied automatically at startup; back up the data volume before updating the stack
