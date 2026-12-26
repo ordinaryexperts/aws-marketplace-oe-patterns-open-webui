@@ -1,5 +1,57 @@
 # Unreleased
 
+# 1.3.1
+
+Security hotfix: custom vLLM arguments were written to CloudWatch Logs.
+
+* What leaked: every release from 1.0.0 through 1.3.0 wrote the full value of the `CustomVllmConfigParameterArn` SSM parameter (the custom vLLM command-line arguments) to logs that the CloudWatch agent ships, in two places:
+  * `/var/log/cloud-init-output.log`, via a `Custom vLLM args: ...` line printed by user data. Shipped to the stack's system log group (`<stack>-AsgSystemLogGroup-*`), stream `<instance-id>-/var/log/cloud-init-output.log`.
+  * `/var/log/vllm.log`, via vLLM's own `non-default args: {...}` startup line, which repeats on every vLLM restart. Shipped to the stack's app log group (`<stack>-AsgAppLogGroup-*`), stream `<instance-id>-/var/log/vllm.log`. That group keeps logs for 2 years and is retained after the stack is deleted.
+  * You are affected only if you set `CustomVllmConfigParameterArn` and put a secret in it, such as `--api-key` or `--hf-token`. The `HfTokenParameterArn` parameter added in 1.3.0 was not affected: that token is never logged. Anyone who can read those log groups could read the values.
+* Fixes:
+  * User data no longer prints custom vLLM args. It logs only how many words were applied.
+  * vLLM now starts with a logging config (`/etc/vllm/logging.json`, via `VLLM_LOGGING_CONFIG_PATH`). It keeps vLLM's default output but turns off the `non-default args` dump (the `vllm.entrypoints.utils` logger at WARNING).
+  * The CloudWatch agent config in the AMI also drops any `non-default args:` line from `vllm.log` before shipping it, in case a future vLLM logs it from elsewhere.
+  * `/opt/oe/patterns/secrets.json` (the decrypted Open WebUI secret key) is now mode 600 in a mode 700 directory; it was world-readable (644). `/root/start-vllm.sh` and `/root/start-open-webui.sh` are created mode 700 before any secret is written to them.
+  * The boot readiness check now polls vLLM's `/health` instead of `/v1/models`. With `--api-key` set, vLLM requires the key on every `/v1` path, so stacks with `--api-key` in custom args never signalled success before.
+  * If the custom vLLM config parameter can't be read, user data now logs an error and starts vLLM without custom args.
+  * User data was within about 140 bytes of EC2's 16384-byte limit, so a stack with a long name, hostname or SSM parameter ARN could fail with `User data is limited to 16384 bytes`. The static files (the vLLM and Open WebUI systemd units, their logrotate configs, the nginx site and the vLLM logging config) are now part of the AMI. User data now has about 1.7 KB of headroom even with long names. The files' contents are unchanged.
+* AMI:
+  * aws-marketplace-utilities provisioning scripts 1.7.6 -> 1.12.0: `full-upgrade` installs the current Ubuntu kernel and the superseded kernel is purged, so the AMI no longer ships the source AMI's old kernel and its CVEs.
+  * The current linux-aws kernel is 7.0, and NVIDIA's DKMS driver 580.95.05 (bundled with CUDA 13.0.2) does not compile on it. The NVIDIA driver now comes from Ubuntu's archive: driver 580.95.05 -> 580.196.07 (same 580 branch), with Canonical's precompiled, signed kernel modules (`linux-modules-nvidia-580-open-aws`). These track `linux-aws`, so a kernel security update also brings a matching NVIDIA module, with no DKMS compile at boot. NVIDIA's same-named driver packages are pinned out (`/etc/apt/preferences.d/nvidia-driver-from-ubuntu`) so a later `apt upgrade` can't swap in mismatched userspace libraries. Only the CUDA toolkit (13.0.2, unchanged) is installed from NVIDIA's installer.
+  * The AMI build now fails if the boot kernel's NVIDIA module isn't from the same driver release as the userspace libraries, or if apt would later change a driver package.
+  * Still Ubuntu 24.04, CUDA 13.0.2, cuDNN 9.13.0, vLLM 0.20.0, Open WebUI 0.14.0.
+* oe-patterns-cdk-common 4.7.0 -> 4.9.0. The system log group's retention changes from 731 to 90 days. On stack update the retention changes in place, and CloudWatch then deletes events older than 90 days from that group. The app log group, which holds `vllm.log`, stays at 731 days. 4.8.0's ElastiCache helpers and duplicate-policy check don't change this stack.
+* Bump versioned AMI parameter to `AsgAmiIdv131`. Updating the stack replaces the instance.
+* If you use `--api-key` in custom vLLM args, also set `OPENAI_API_KEY=<same key>` in the Open WebUI config parameter so Open WebUI can reach vLLM. For a Hugging Face token, use `HfTokenParameterArn` rather than `--hf-token`.
+
+Remediation, if you put a secret in custom vLLM args:
+
+1. Rotate the secret. Treat any `--api-key` value as exposed and replace it with a new one. Revoke any Hugging Face token passed with `--hf-token` at https://huggingface.co/settings/tokens, create a new one, and store it in an SSM SecureString referenced by `HfTokenParameterArn`. Update your SSM parameters with the new values.
+2. Update the stack to 1.3.1, so the new instance no longer logs the values.
+3. Delete the affected log streams from every stack that used the custom vLLM config, including deleted stacks: their log groups are retained. Do this in each region you deployed to. You can keep the current instance's streams, which 1.3.1 wrote.
+   * Console: CloudWatch > Logs > Log groups. Open `<stack>-AsgSystemLogGroup-*`, select every stream ending in `-/var/log/cloud-init-output.log`, and choose Delete. Then open `<stack>-AsgAppLogGroup-*` and delete every stream ending in `-/var/log/vllm.log`.
+   * CLI (set STACK, REGION and KEEP; KEEP is the current 1.3.1 instance ID, or `none`):
+
+         STACK=my-open-webui-stack REGION=us-east-1 KEEP=i-0123456789abcdef0
+         for spec in "AsgSystemLogGroup:/var/log/cloud-init-output.log" "AsgAppLogGroup:/var/log/vllm.log"; do
+           group_kind=${spec%%:*}; file=${spec#*:}
+           for group in $(aws logs describe-log-groups --region "$REGION" \
+               --log-group-name-prefix "$STACK-$group_kind-" \
+               --query 'logGroups[].logGroupName' --output text); do
+             aws logs describe-log-streams --region "$REGION" --log-group-name "$group" \
+               --query "logStreams[?ends_with(logStreamName, '-$file')].logStreamName" --output text \
+             | tr '\t' '\n' | grep -v "^$KEEP-" | grep . \
+             | while read -r stream; do
+                 echo "Deleting $group $stream"
+                 aws logs delete-log-stream --region "$REGION" --log-group-name "$group" --log-stream-name "$stream"
+               done
+           done
+         done
+
+   * Deleting a stream is permanent and removes all of its events.
+   * If you exported these log groups elsewhere, also delete the copies. That includes S3 exports, subscription filters to Firehose, OpenSearch or Lambda, and a central logging account.
+
 # 1.3.0
 
 * Upgrading to Open WebUI 0.14.0 (from 0.11.0)
