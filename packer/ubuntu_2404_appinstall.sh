@@ -1,4 +1,4 @@
-SCRIPT_VERSION=1.7.6
+SCRIPT_VERSION=1.12.0
 SCRIPT_PREINSTALL=ubuntu_2204_2404_preinstall.sh
 SCRIPT_POSTINSTALL=ubuntu_2204_2404_postinstall.sh
 OPEN_WEBUI_VERSION=0.14.0
@@ -152,7 +152,13 @@ cat <<EOF > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
             "file_path": "/var/log/vllm.log",
             "log_group_name": "ASG_APP_LOG_GROUP_PLACEHOLDER",
             "log_stream_name": "{instance_id}-/var/log/vllm.log",
-            "timezone": "UTC"
+            "timezone": "UTC",
+            "filters": [
+              {
+                "type": "exclude",
+                "expression": "non-default args:"
+              }
+            ]
           }
         ]
       }
@@ -255,4 +261,31 @@ echo "Downloading postinstall script..."
 curl -sS -O "https://raw.githubusercontent.com/ordinaryexperts/aws-marketplace-utilities/$SCRIPT_VERSION/packer_provisioning_scripts/$SCRIPT_POSTINSTALL"
 chmod +x "$SCRIPT_POSTINSTALL"
 ./"$SCRIPT_POSTINSTALL"
+POSTINSTALL_EXIT_CODE=$?
 rm $SCRIPT_POSTINSTALL
+if [ $POSTINSTALL_EXIT_CODE -ne 0 ]; then
+    echo "ERROR: Postinstall script exited with code $POSTINSTALL_EXIT_CODE"
+    exit 1
+fi
+
+# The postinstall purges every kernel except the newest linux-image-*-aws, which is the one the
+# AMI boots. The NVIDIA driver's kernel module must exist for that kernel, or nvidia-smi fails at
+# boot. Build it through DKMS (a no-op if the driver install already built it), then fail the
+# build if the boot kernel still has no nvidia module.
+BOOT_KERNEL=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-[0-9]*-aws' 2>/dev/null \
+    | awk '$1=="ii" {print $2}' | sed -E 's/^linux-image-//' | sort -V | tail -1)
+if [ -z "$BOOT_KERNEL" ]; then
+    echo "ERROR: no installed linux-image-*-aws kernel found"
+    exit 1
+fi
+echo "AMI boot kernel: $BOOT_KERNEL"
+if command -v dkms > /dev/null; then
+    dkms autoinstall -k "$BOOT_KERNEL" || { echo "ERROR: dkms autoinstall failed for $BOOT_KERNEL"; exit 1; }
+    dkms status
+fi
+if ! modinfo -k "$BOOT_KERNEL" nvidia > /dev/null; then
+    echo "ERROR: no nvidia kernel module for boot kernel $BOOT_KERNEL"
+    exit 1
+fi
+echo "nvidia kernel module present for $BOOT_KERNEL: $(modinfo -k "$BOOT_KERNEL" -F version nvidia)"
+ls /boot/vmlinuz-*

@@ -95,3 +95,16 @@ def test_lambda_runtimes_are_supported():
     t = synth().to_json()
     runtimes = {r["Properties"]["Runtime"] for r in t["Resources"].values() if r["Type"] == "AWS::Lambda::Function"}
     assert runtimes and "python3.10" not in runtimes
+
+
+def test_versioned_ami_parameter():
+    t = synth().to_json()
+    assert "AsgAmiIdv131" in t["Parameters"]
+    assert "AsgAmiIdv130" not in t["Parameters"]
+
+
+def test_log_group_retention():
+    # cdk-common 4.9.0: system log group (cloud-init, syslog) 90 days; app log group (vllm.log) 731 days
+    res = synth().to_json()["Resources"]
+    assert res["AsgSystemLogGroup"]["Properties"]["RetentionInDays"] == 90
+    assert res["AsgAppLogGroup"]["Properties"]["RetentionInDays"] == 731

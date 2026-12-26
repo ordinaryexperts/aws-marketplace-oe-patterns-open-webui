@@ -1,14 +1,20 @@
 #!/bin/bash
 
+# /opt/oe/patterns holds decrypted secrets: root-only directory, files written under umask 077.
 mkdir -p /opt/oe/patterns
+chmod 700 /opt/oe/patterns
 
 SECRET_NAME=$(aws secretsmanager describe-secret --secret-id ${SecretArn} --region ${AWS::Region} | jq -r .Name)
-aws ssm get-parameter \
-    --name "/aws/reference/secretsmanager/$SECRET_NAME" \
-    --with-decryption \
-    --query Parameter.Value \
-    --region ${AWS::Region} \
-| jq -r . > /opt/oe/patterns/secrets.json
+(
+    umask 077
+    aws ssm get-parameter \
+        --name "/aws/reference/secretsmanager/$SECRET_NAME" \
+        --with-decryption \
+        --query Parameter.Value \
+        --region ${AWS::Region} \
+    | jq -r . > /opt/oe/patterns/secrets.json
+)
+chmod 600 /opt/oe/patterns/secrets.json
 
 WEBUI_SECRET_KEY=$(cat /opt/oe/patterns/secrets.json | jq -r .WEBUI_SECRET_KEY)
 
@@ -94,13 +100,59 @@ fi
 
 # VLLM
 
-# custom vllm config - fetch additional CLI arguments from SSM Parameter Store
+# custom vllm config - fetch additional CLI arguments from SSM Parameter Store.
+# The values can hold secrets (--api-key, --hf-token), and this script's output is shipped to
+# CloudWatch Logs via cloud-init-output.log, so only the number of words is logged, never the values.
 CUSTOM_VLLM_ARGS=""
 if [[ "${CustomVllmConfigParameterArn}" != "" ]]; then
     echo "Fetching custom vLLM config from ${CustomVllmConfigParameterArn}..."
-    CUSTOM_VLLM_ARGS=$(aws ssm get-parameter --region ${AWS::Region} --name "${CustomVllmConfigParameterArn}" --with-decryption --output text --query Parameter.Value)
-    echo "Custom vLLM args: $CUSTOM_VLLM_ARGS"
+    if CUSTOM_VLLM_ARGS=$(aws ssm get-parameter --region ${AWS::Region} --name "${CustomVllmConfigParameterArn}" --with-decryption --output text --query Parameter.Value); then
+        echo "Custom vLLM args applied: $(wc -w <<< "$CUSTOM_VLLM_ARGS") words (values are not logged)"
+    else
+        CUSTOM_VLLM_ARGS=""
+        echo "ERROR: could not read custom vLLM config from ${CustomVllmConfigParameterArn}; starting vLLM without custom args"
+    fi
 fi
+
+# vLLM logging config. Same handler and format as vLLM's built-in default, plus one change:
+# the vllm.entrypoints.utils logger is raised to WARNING. At INFO that logger prints every
+# non-default CLI argument at startup ("non-default args: {...}"), including the values of
+# --api-key and --hf-token, into /var/log/vllm.log, which is shipped to CloudWatch Logs.
+# It logs nothing else at INFO. The CloudWatch agent config in the AMI also drops that line
+# from vllm.log, in case a future vLLM moves it to another logger.
+mkdir -p /etc/vllm
+cat <<'EOF' > /etc/vllm/logging.json
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "formatters": {
+    "vllm": {
+      "class": "vllm.logging_utils.NewLineFormatter",
+      "datefmt": "%m-%d %H:%M:%S",
+      "format": "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s"
+    }
+  },
+  "handlers": {
+    "vllm": {
+      "class": "logging.StreamHandler",
+      "formatter": "vllm",
+      "level": "INFO",
+      "stream": "ext://sys.stdout"
+    }
+  },
+  "loggers": {
+    "vllm": {
+      "handlers": ["vllm"],
+      "level": "INFO",
+      "propagate": false
+    },
+    "vllm.entrypoints.utils": {
+      "level": "WARNING"
+    }
+  }
+}
+EOF
+chmod 644 /etc/vllm/logging.json
 
 # Hugging Face token (private or gated models). Fetched from SSM at boot and written to a
 # root-only env file that only the vllm systemd unit reads. Never echoed to logs.
@@ -157,6 +209,8 @@ case "${ModelName}" in
 esac
 echo "Default max-model-len args for ${ModelName}: $DEFAULT_MAX_MODEL_LEN_ARGS"
 
+# start-vllm.sh holds the custom args: create it root-only before writing to it.
+install -m 700 /dev/null /root/start-vllm.sh
 cat <<EOF > /root/start-vllm.sh
 #!/bin/bash
 
@@ -175,7 +229,6 @@ fi
 # Model loading from NVMe takes ~3 minutes after download completes.
 vllm serve ${ModelName} --gpu-memory-utilization 0.95 $TOOL_CALL_ARGS $DEFAULT_MAX_MODEL_LEN_ARGS $CUSTOM_VLLM_ARGS
 EOF
-chmod 700 /root/start-vllm.sh
 
 cat <<'EOF' > /etc/systemd/system/vllm.service
 [Unit]
@@ -192,6 +245,7 @@ RestartSec=3
 StandardOutput=append:/var/log/vllm.log
 StandardError=append:/var/log/vllm.log
 Environment="PATH=/opt/open-webui-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="VLLM_LOGGING_CONFIG_PATH=/etc/vllm/logging.json"
 EnvironmentFile=-/root/vllm.env
 
 [Install]
@@ -213,6 +267,8 @@ EOF
 
 # Open WebUI
 
+# start-open-webui.sh holds WEBUI_SECRET_KEY: create it root-only before writing to it.
+install -m 700 /dev/null /root/start-open-webui.sh
 cat <<EOF > /root/start-open-webui.sh
 #!/bin/bash
 
@@ -264,7 +320,6 @@ fi
 # Start Open WebUI
 open-webui serve
 EOF
-chmod 700 /root/start-open-webui.sh
 
 cat <<'EOF' > /etc/systemd/system/open-webui.service
 [Unit]
@@ -333,9 +388,12 @@ else
     success=1  # Indicate failure
 fi
 
-# Wait for vLLM to be ready before signaling CloudFormation
+# Wait for vLLM to be ready before signaling CloudFormation.
+# /health, not /v1/models: when an API key is set (--api-key or VLLM_API_KEY), vLLM requires it
+# on every /v1 path, so /v1/models answers 401 and the stack would never signal success.
+# vLLM only starts serving once the model is loaded, so /health returning 200 means ready.
 echo "Waiting for vLLM model loading to complete (this may take 60+ minutes)..."
-URL="http://127.0.0.1:8000/v1/models"
+URL="http://127.0.0.1:8000/health"
 TIMEOUT=10
 MAX_RETRIES=360
 

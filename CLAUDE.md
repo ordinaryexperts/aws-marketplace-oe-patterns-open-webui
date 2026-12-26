@@ -160,9 +160,12 @@ The `case` statement in `user_data.sh` that selects vLLM's `--tool-call-parser` 
 ### Conditional SSM-Read IAM Policies
 The three conditional IAM policies that let the instance role read optional SSM parameters (`CustomOpenWebuiConfigParameterArn`, `CustomVllmConfigParameterArn`, `HfTokenParameterArn`) are passed into the `Asg` construct via `additional_iam_role_policies` as `Fn.condition_if(...)` (`Fn::If`) entries, rather than applied afterward as positional `Policies.N` property overrides on the synthesized role.
 
+### Secrets Never Reach Logs
+`cloud-init-output.log`, `/var/log/vllm.log` and the other agent-shipped files go to CloudWatch Logs, so never print secret values in user data (no `set -x`; custom vLLM args are logged only as a word count). vLLM's startup `non-default args: {...}` dump (logger `vllm.entrypoints.utils`) is turned off by `/etc/vllm/logging.json` (`VLLM_LOGGING_CONFIG_PATH` in `vllm.service`), and the CloudWatch agent config in the packer script also excludes that line from `vllm.log`. Re-check both when bumping vLLM. Secret files (`/opt/oe/patterns/secrets.json`, `/root/vllm.env`, `/root/start-*.sh`) are root-only.
+
 ### Health Checks
 - ALB health check: `/elb-check` endpoint (returns 200 OK)
-- Instance readiness: User data script waits for both Open WebUI and vLLM to respond before signaling success
+- Instance readiness: User data script waits for both Open WebUI and vLLM (`/health`, which needs no API key) to respond before signaling success
 
 ## Git Workflow
 
