@@ -95,3 +95,38 @@ def test_lambda_runtimes_are_supported():
     t = synth().to_json()
     runtimes = {r["Properties"]["Runtime"] for r in t["Resources"].values() if r["Type"] == "AWS::Lambda::Function"}
     assert runtimes and "python3.10" not in runtimes
+
+
+def test_versioned_ami_parameter():
+    t = synth().to_json()
+    assert "AsgAmiIdv131" in t["Parameters"]
+    assert "AsgAmiIdv130" not in t["Parameters"]
+
+
+def test_log_group_retention():
+    # cdk-common 4.9.0: system log group (cloud-init, syslog) 90 days; app log group (vllm.log) 731 days
+    res = synth().to_json()["Resources"]
+    assert res["AsgSystemLogGroup"]["Properties"]["RetentionInDays"] == 90
+    assert res["AsgAppLogGroup"]["Properties"]["RetentionInDays"] == 731
+
+
+def test_rendered_user_data_fits_ec2_limit_with_long_inputs():
+    """EC2 rejects user data over 16384 bytes (raw, before base64). 1.3.0 was within
+    139 bytes of it for the dev stack; render with long but realistic values and keep
+    a margin, so customers with long stack names, hostnames or ARNs can deploy."""
+    import re
+    t = synth().to_json()
+    lt = next(r for r in t["Resources"].values() if r["Type"] == "AWS::EC2::LaunchTemplate")
+    body = lt["Properties"]["LaunchTemplateData"]["UserData"]["Fn::Base64"]["Fn::Sub"][0]
+    arn = "arn:aws:ssm:ap-southeast-2:123456789012:parameter/" + "p" * 70
+    long_values = {
+        "AWS::Region": "ap-southeast-2", "AWS::StackName": "s" * 64,
+        "CustomOpenWebuiConfigParameterArn": arn, "CustomVllmConfigParameterArn": arn,
+        "HfTokenParameterArn": arn, "Hostname": "h" * 80, "HostedZoneName": "z" * 60,
+        "ModelName": "m" * 80, "SecretArn": "arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:" + "x" * 90,
+        "InstanceSecretName": "s" * 64 + "/instance/credentials",
+        "AsgAppLogGroup": "g" * 100, "AsgSystemLogGroup": "g" * 100,
+    }
+    rendered = re.sub(r"\$\{([^}!]+)\}", lambda m: long_values.get(m.group(1), "v" * 64), body)
+    size = len(rendered.encode())
+    assert size <= 16384 - 1024, f"rendered user data is {size} bytes"

@@ -291,6 +291,13 @@ The vLLM configuration parameter accepts additional command-line arguments that 
 
 See the [vLLM documentation](https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html) for the complete list of options.
 
+**Secrets in custom vLLM args:**
+- For a Hugging Face token, use the `HfTokenParameterArn` parameter rather than `--hf-token`. The token then reaches vLLM through a root-only env file and never appears on the command line.
+- `--api-key` works in the custom args. Since 1.3.1 the pattern does not log custom arg values: user data logs only how many words there are, and vLLM's startup dump of non-default args is turned off (`/etc/vllm/logging.json` in the AMI, set through `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`). The CloudWatch agent also drops that line from `vllm.log`. If you set your own `VLLM_LOGGING_CONFIG_PATH`, keep the `vllm.entrypoints.utils` logger at `WARNING` or higher.
+- With `--api-key` set, vLLM requires the key on every `/v1` path, including the one Open WebUI uses. Add `OPENAI_API_KEY=<same key>` to the Open WebUI config parameter so Open WebUI can still reach vLLM.
+- Custom args are still on the vLLM command line, so local users on the instance can see them in the process list (`ps`), and they're in the root-only `/root/start-vllm.sh`.
+- Releases before 1.3.1 logged custom arg values to CloudWatch Logs. See the 1.3.1 entry in `CHANGELOG.md` for remediation.
+
 ### Open WebUI Configuration Options
 
 The Open WebUI configuration parameter accepts environment variable assignments, one per line. Each line should be in the format `VAR_NAME=value`. Empty lines and lines starting with `#` (comments) are ignored.
