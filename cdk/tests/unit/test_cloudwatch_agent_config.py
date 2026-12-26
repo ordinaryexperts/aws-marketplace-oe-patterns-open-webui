@@ -51,9 +51,44 @@ def test_provisioning_scripts_purge_superseded_kernels():
     assert m and tuple(map(int, m.groups())) >= (1, 12, 0)
 
 
-def test_build_fails_without_nvidia_module_for_boot_kernel():
+def test_build_fails_without_matching_nvidia_module_for_boot_kernel():
     s = APPINSTALL.read_text()
     post = s.index('./"$SCRIPT_POSTINSTALL"')
-    check = s.index('modinfo -k "$BOOT_KERNEL" nvidia')
+    check = s.index('modinfo -k "$BOOT_KERNEL" -F version nvidia')
     assert post < check
-    assert 'dkms autoinstall -k "$BOOT_KERNEL"' in s
+    # module and userspace driver must be the same release
+    assert "libnvidia-compute-580" in s[check:]
+    assert "nvidia-dkms" in s[check:]  # fails if a DKMS driver crept back in
+
+
+# --- NVIDIA driver: Ubuntu's precompiled modules, never NVIDIA's DKMS packages ---
+# NVIDIA's 580.95.05 DKMS source (bundled with CUDA 13.0.2) does not compile on the 7.0
+# linux-aws kernel that the 1.12.0 provisioning scripts' full-upgrade installs.
+
+def _pin_file():
+    s = APPINSTALL.read_text()
+    m = re.search(r"cat <<'EOF' > /etc/apt/preferences.d/nvidia-driver-from-ubuntu\n(.*?)\nEOF\n", s, re.S)
+    assert m, "driver pin file heredoc not found"
+    return m.group(1)
+
+
+def test_driver_packages_pinned_away_from_nvidia_repos():
+    stanzas = [dict(re.findall(r"^([\w-]+): (.*)$", st, re.M)) for st in _pin_file().split("\n\n")]
+    pins = {st["Pin"] for st in stanzas}
+    assert pins == {"release l=NVIDIA CUDA", 'origin ""'}
+    for st in stanzas:
+        assert st["Pin-Priority"] == "-1"
+        globs = st["Package"].split()
+        for g in ("nvidia-*", "libnvidia-*", "linux-modules-nvidia-*"):
+            assert g in globs
+
+
+def test_driver_from_ubuntu_installed_before_cuda_repo_and_toolkit_only():
+    s = APPINSTALL.read_text()
+    pin = s.index("/etc/apt/preferences.d/nvidia-driver-from-ubuntu")
+    driver = s.index("linux-modules-nvidia-580-open-aws nvidia-headless-no-dkms-580-open nvidia-utils-580")
+    cuda_repo = s.index("dpkg -i cuda-repo-ubuntu2404")
+    toolkit = s.index("install cuda-toolkit-13-0")
+    assert pin < driver < cuda_repo < toolkit
+    # the `cuda` metapackage pulls NVIDIA's DKMS driver; only the toolkit is installed
+    assert not re.search(r"apt-get[^\n]* install cuda\b(?!-)", s)

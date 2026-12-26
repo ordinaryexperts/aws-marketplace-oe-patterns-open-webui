@@ -17,8 +17,9 @@ Security hotfix: custom vLLM arguments were written to CloudWatch Logs.
   * If the custom vLLM config parameter can't be read, user data now logs an error and starts vLLM without custom args.
 * AMI:
   * aws-marketplace-utilities provisioning scripts 1.7.6 -> 1.12.0: `full-upgrade` installs the current Ubuntu kernel and the superseded kernel is purged, so the AMI no longer ships the source AMI's old kernel and its CVEs.
-  * The AMI build now fails if the boot kernel has no NVIDIA kernel module.
-  * Still Ubuntu 24.04, NVIDIA driver 580.95.05, CUDA 13.0.2, vLLM 0.20.0, Open WebUI 0.14.0.
+  * The current linux-aws kernel is 7.0, and NVIDIA's DKMS driver 580.95.05 (bundled with CUDA 13.0.2) does not compile on it. The NVIDIA driver now comes from Ubuntu's archive: driver 580.95.05 -> 580.196.07 (same 580 branch), with Canonical's precompiled, signed kernel modules (`linux-modules-nvidia-580-open-aws`). These track `linux-aws`, so a kernel security update also brings a matching NVIDIA module, with no DKMS compile at boot. NVIDIA's same-named driver packages are pinned out (`/etc/apt/preferences.d/nvidia-driver-from-ubuntu`) so a later `apt upgrade` can't swap in mismatched userspace libraries. Only the CUDA toolkit (13.0.2, unchanged) is installed from NVIDIA's installer.
+  * The AMI build now fails if the boot kernel's NVIDIA module isn't from the same driver release as the userspace libraries, or if apt would later change a driver package.
+  * Still Ubuntu 24.04, CUDA 13.0.2, cuDNN 9.13.0, vLLM 0.20.0, Open WebUI 0.14.0.
 * oe-patterns-cdk-common 4.7.0 -> 4.9.0. The system log group's retention changes from 731 to 90 days. On stack update the retention changes in place, and CloudWatch then deletes events older than 90 days from that group. The app log group, which holds `vllm.log`, stays at 731 days. 4.8.0's ElastiCache helpers and duplicate-policy check don't change this stack.
 * Bump versioned AMI parameter to `AsgAmiIdv131`. Updating the stack replaces the instance.
 * If you use `--api-key` in custom vLLM args, also set `OPENAI_API_KEY=<same key>` in the Open WebUI config parameter so Open WebUI can reach vLLM. For a Hugging Face token, use `HfTokenParameterArn` rather than `--hf-token`.

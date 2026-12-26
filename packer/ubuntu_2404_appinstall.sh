@@ -176,7 +176,31 @@ apt-get install -y -qq rustc cargo > /dev/null
 echo "Installing nvtop..."
 apt-get install -y -qq nvtop > /dev/null
 
-# CUDA and matching NVIDIA driver
+# NVIDIA driver, from Ubuntu's archive (restricted). linux-modules-nvidia-580-open-aws holds
+# precompiled, signed modules for the linux-aws kernel ABI and moves in step with linux-aws, so the
+# driver matches the kernel at build time and after kernel security updates on the instance.
+# NVIDIA's own driver packages (which the `cuda` metapackage pulls) build the module with DKMS, and
+# 580.95.05, the driver bundled with CUDA 13.0.2, does not compile on the 7.0 kernel that the
+# preinstall's full-upgrade installs.
+# NVIDIA's repos carry driver packages with the same names, and their pin file below gives
+# "NVIDIA CUDA" priority 600, so apt would install or upgrade to NVIDIA's userspace and leave it
+# mismatched with Ubuntu's kernel module. Pin them out; the CUDA toolkit has no driver dependencies.
+# The local installer repos below have an empty origin.
+cat <<'EOF' > /etc/apt/preferences.d/nvidia-driver-from-ubuntu
+Package: nvidia-* libnvidia-* linux-modules-nvidia-* linux-objects-nvidia-* linux-signatures-nvidia-*
+Pin: release l=NVIDIA CUDA
+Pin-Priority: -1
+
+Package: nvidia-* libnvidia-* linux-modules-nvidia-* linux-objects-nvidia-* linux-signatures-nvidia-*
+Pin: origin ""
+Pin-Priority: -1
+EOF
+echo "Installing NVIDIA driver 580 (Ubuntu precompiled kernel modules)..."
+apt-get update -qq
+apt-get -y install linux-modules-nvidia-580-open-aws nvidia-headless-no-dkms-580-open nvidia-utils-580 > /dev/null \
+    || { echo "ERROR: NVIDIA driver install failed"; exit 1; }
+
+# CUDA toolkit (the driver is installed above)
 echo "Downloading CUDA repository configuration..."
 wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-ubuntu2404.pin
 mv cuda-ubuntu2404.pin /etc/apt/preferences.d/cuda-repository-pin-600
@@ -189,8 +213,8 @@ dpkg -i cuda-repo-ubuntu2404-13-0-local_13.0.2-580.95.05-1_amd64.deb
 cp /var/cuda-repo-ubuntu2404-13-0-local/cuda-*-keyring.gpg /usr/share/keyrings/
 apt-get update -qq
 
-echo "Installing CUDA toolkit and driver (this will take several minutes)..."
-apt-get -y install cuda > /dev/null
+echo "Installing CUDA toolkit (this will take several minutes)..."
+apt-get -y install cuda-toolkit-13-0 > /dev/null || { echo "ERROR: CUDA toolkit install failed"; exit 1; }
 
 # cuDNN
 echo "Downloading cuDNN 9.13.0 installer (this may take a few minutes)..."
@@ -269,23 +293,28 @@ if [ $POSTINSTALL_EXIT_CODE -ne 0 ]; then
 fi
 
 # The postinstall purges every kernel except the newest linux-image-*-aws, which is the one the
-# AMI boots. The NVIDIA driver's kernel module must exist for that kernel, or nvidia-smi fails at
-# boot. Build it through DKMS (a no-op if the driver install already built it), then fail the
-# build if the boot kernel still has no nvidia module.
+# AMI boots. Fail the build unless that kernel has an nvidia module from the same driver release as
+# the userspace libraries (a mismatch makes nvidia-smi and CUDA fail at boot), the driver is the
+# precompiled one rather than DKMS, and a later apt upgrade would not swap any driver package.
 BOOT_KERNEL=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-[0-9]*-aws' 2>/dev/null \
     | awk '$1=="ii" {print $2}' | sed -E 's/^linux-image-//' | sort -V | tail -1)
 if [ -z "$BOOT_KERNEL" ]; then
     echo "ERROR: no installed linux-image-*-aws kernel found"
     exit 1
 fi
-echo "AMI boot kernel: $BOOT_KERNEL"
-if command -v dkms > /dev/null; then
-    dkms autoinstall -k "$BOOT_KERNEL" || { echo "ERROR: dkms autoinstall failed for $BOOT_KERNEL"; exit 1; }
-    dkms status
-fi
-if ! modinfo -k "$BOOT_KERNEL" nvidia > /dev/null; then
-    echo "ERROR: no nvidia kernel module for boot kernel $BOOT_KERNEL"
+MODULE_VERSION=$(modinfo -k "$BOOT_KERNEL" -F version nvidia 2>/dev/null)
+USERSPACE_VERSION=$(dpkg-query -W -f='${Version}' libnvidia-compute-580 2>/dev/null | sed 's/-.*//')
+echo "AMI boot kernel: $BOOT_KERNEL; nvidia module: ${MODULE_VERSION:-none}; libnvidia-compute-580: ${USERSPACE_VERSION:-none}"
+if [ -z "$MODULE_VERSION" ] || [ "$MODULE_VERSION" != "$USERSPACE_VERSION" ]; then
+    echo "ERROR: nvidia kernel module for $BOOT_KERNEL does not match the userspace driver"
     exit 1
 fi
-echo "nvidia kernel module present for $BOOT_KERNEL: $(modinfo -k "$BOOT_KERNEL" -F version nvidia)"
+if dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'nvidia-dkms-*' 2>/dev/null | grep -q '^ii'; then
+    echo "ERROR: a DKMS NVIDIA driver is installed; expected Ubuntu's precompiled modules"
+    exit 1
+fi
+if apt-get -s dist-upgrade | grep -E '^(Inst|Remv) ((lib)?nvidia-|linux-modules-nvidia-)'; then
+    echo "ERROR: apt would change NVIDIA driver packages after the build"
+    exit 1
+fi
 ls /boot/vmlinuz-*

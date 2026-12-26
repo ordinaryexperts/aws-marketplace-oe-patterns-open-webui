@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This is an AWS Marketplace pattern that deploys Open WebUI with vLLM for running LLMs on AWS. The project consists of:
 
-1. **Custom AMI** built with Packer (Ubuntu 22.04 with CUDA, cuDNN, vLLM, and Open WebUI pre-installed)
+1. **Custom AMI** built with Packer (Ubuntu 24.04 with the NVIDIA 580 driver, CUDA 13.0, cuDNN, vLLM, and Open WebUI pre-installed)
 2. **CDK Infrastructure** (Python) that synthesizes to CloudFormation templates
 3. **GPU-accelerated inference** using NVIDIA GPUs (g6e instance family)
 
@@ -159,6 +159,9 @@ The `case` statement in `user_data.sh` that selects vLLM's `--tool-call-parser` 
 
 ### Conditional SSM-Read IAM Policies
 The three conditional IAM policies that let the instance role read optional SSM parameters (`CustomOpenWebuiConfigParameterArn`, `CustomVllmConfigParameterArn`, `HfTokenParameterArn`) are passed into the `Asg` construct via `additional_iam_role_policies` as `Fn.condition_if(...)` (`Fn::If`) entries, rather than applied afterward as positional `Policies.N` property overrides on the synthesized role.
+
+### NVIDIA Driver Comes From Ubuntu
+The AMI installs the NVIDIA driver from Ubuntu's archive (`linux-modules-nvidia-580-open-aws`, `nvidia-headless-no-dkms-580-open`, `nvidia-utils-580`): precompiled modules that track the `linux-aws` kernel. It installs only `cuda-toolkit-13-0` from NVIDIA's local installer, never the `cuda` metapackage, which pulls NVIDIA's DKMS driver; 580.95.05 doesn't compile on the 7.0 kernel. `/etc/apt/preferences.d/nvidia-driver-from-ubuntu` pins NVIDIA's same-named driver packages to -1. The end of the packer script fails the build if the boot kernel's module version differs from `libnvidia-compute-580`.
 
 ### Secrets Never Reach Logs
 `cloud-init-output.log`, `/var/log/vllm.log` and the other agent-shipped files go to CloudWatch Logs, so never print secret values in user data (no `set -x`; custom vLLM args are logged only as a word count). vLLM's startup `non-default args: {...}` dump (logger `vllm.entrypoints.utils`) is turned off by `/etc/vllm/logging.json` (`VLLM_LOGGING_CONFIG_PATH` in `vllm.service`), and the CloudWatch agent config in the packer script also excludes that line from `vllm.log`. Re-check both when bumping vLLM. Secret files (`/opt/oe/patterns/secrets.json`, `/root/vllm.env`, `/root/start-*.sh`) are root-only.
