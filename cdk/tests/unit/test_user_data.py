@@ -2,12 +2,20 @@ import re, subprocess
 from pathlib import Path
 
 UD = Path(__file__).resolve().parents[2] / "open_webui" / "user_data.sh"
+# Static files (systemd units, logrotate, vLLM logging config) are baked into the AMI.
+APPINSTALL = Path(__file__).resolve().parents[3] / "packer" / "ubuntu_2404_appinstall.sh"
+
+
+def _ami_file(path):
+    m = re.search(r"cat <<'EOF' > " + re.escape(path) + r"\n(.*?)\nEOF\n", APPINSTALL.read_text(), re.S)
+    assert m, f"{path} heredoc not found in the packer script"
+    return m.group(1)
 
 
 def _hf_token_block():
     s = UD.read_text()
     start = s.index("rm -f /root/vllm.env")
-    end = s.index("# Tool-calling parser")
+    end = s.index("# Default tool-call parser")
     return s[start:end]
 
 
@@ -89,10 +97,29 @@ def test_user_data_is_valid_bash_after_substitution():
 
 
 def test_environment_file_only_in_vllm_unit():
+    assert "EnvironmentFile=-/root/vllm.env" in _ami_file("/etc/systemd/system/vllm.service")
+    assert "EnvironmentFile" not in _ami_file("/etc/systemd/system/open-webui.service")
+
+
+def test_static_files_live_in_the_ami_not_user_data():
+    # User data is capped at 16384 bytes by EC2; keep static content in the AMI.
     s = UD.read_text()
-    before, after = s.split("/etc/systemd/system/open-webui.service")
-    assert "EnvironmentFile=-/root/vllm.env" in before
-    assert "EnvironmentFile=-/root/vllm.env" not in after
+    for path in ("/etc/systemd/system/", "/etc/logrotate.d/", "/etc/vllm/"):
+        assert path not in s, path
+    for path in ("/etc/systemd/system/vllm.service", "/etc/systemd/system/open-webui.service",
+                 "/etc/logrotate.d/vllm", "/etc/logrotate.d/open-webui", "/etc/vllm/logging.json"):
+        _ami_file(path)
+    for unit in ("vllm.service", "open-webui.service"):
+        assert f"systemctl enable {unit}" in s and f"systemctl start {unit}" in s
+
+
+def test_nginx_site_in_ami_with_hostname_filled_by_user_data():
+    site = _ami_file("/etc/nginx/sites-available/openwebui")
+    assert "server_name HOSTNAME_PLACEHOLDER;" in site
+    assert "proxy_set_header Host $host;" in site  # quoted heredoc: no \$ escapes
+    s = UD.read_text()
+    assert "server {" not in s
+    assert "sed -i 's|HOSTNAME_PLACEHOLDER|${Hostname}|' /etc/nginx/sites-available/openwebui" in s
 
 
 # --- 1.3.1: custom vLLM args and other secrets must never reach logs ---
@@ -108,7 +135,7 @@ def _block(start_marker, end_marker):
 
 
 def _custom_vllm_args_block():
-    return _block("CUSTOM_VLLM_ARGS=\"\"", "# vLLM logging config.")
+    return _block("CUSTOM_VLLM_ARGS=\"\"", "# Hugging Face token")
 
 
 def _run_custom_vllm_args_block(arn, aws_fn, tmp_path):
@@ -157,16 +184,12 @@ def test_no_xtrace_in_user_data():
 
 
 def _vllm_logging_config():
-    s = UD.read_text()
-    m = re.search(r"cat <<'EOF' > /etc/vllm/logging.json\n(.*?)\nEOF\n", s, re.S)
-    assert m, "vLLM logging config heredoc not found"
     import json
-    return json.loads(m.group(1))
+    return json.loads(_ami_file("/etc/vllm/logging.json"))
 
 
 def test_vllm_service_uses_logging_config():
-    s = UD.read_text()
-    unit = s[s.index("/etc/systemd/system/vllm.service"):s.index("systemctl enable vllm.service")]
+    unit = _ami_file("/etc/systemd/system/vllm.service")
     assert 'Environment="VLLM_LOGGING_CONFIG_PATH=/etc/vllm/logging.json"' in unit
 
 

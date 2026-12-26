@@ -168,6 +168,114 @@ cat <<EOF > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
 }
 EOF
 
+# Static service files. user data writes the start scripts they run, then enables and starts
+# the services. Kept here, not in user data, which EC2 caps at 16384 bytes.
+# vLLM logging config (VLLM_LOGGING_CONFIG_PATH in vllm.service). Same handler and format as
+# vLLM's built-in default, plus one change: the vllm.entrypoints.utils logger is raised to
+# WARNING. At INFO that logger prints every non-default CLI argument at startup
+# ("non-default args: {...}"), including the values of --api-key and --hf-token, into
+# /var/log/vllm.log, which is shipped to CloudWatch Logs. It logs nothing else at INFO. The
+# CloudWatch agent config above also drops that line from vllm.log, in case a future vLLM moves
+# it to another logger.
+mkdir -p /etc/vllm
+cat <<'EOF' > /etc/vllm/logging.json
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "formatters": {
+    "vllm": {
+      "class": "vllm.logging_utils.NewLineFormatter",
+      "datefmt": "%m-%d %H:%M:%S",
+      "format": "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s"
+    }
+  },
+  "handlers": {
+    "vllm": {
+      "class": "logging.StreamHandler",
+      "formatter": "vllm",
+      "level": "INFO",
+      "stream": "ext://sys.stdout"
+    }
+  },
+  "loggers": {
+    "vllm": {
+      "handlers": ["vllm"],
+      "level": "INFO",
+      "propagate": false
+    },
+    "vllm.entrypoints.utils": {
+      "level": "WARNING"
+    }
+  }
+}
+EOF
+chmod 644 /etc/vllm/logging.json
+
+cat <<'EOF' > /etc/systemd/system/vllm.service
+[Unit]
+Description=vLLM
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/root/start-vllm.sh
+KillSignal=SIGTERM
+KillMode=mixed
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/vllm.log
+StandardError=append:/var/log/vllm.log
+Environment="PATH=/opt/open-webui-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="VLLM_LOGGING_CONFIG_PATH=/etc/vllm/logging.json"
+EnvironmentFile=-/root/vllm.env
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<'EOF' > /etc/logrotate.d/vllm
+/var/log/vllm.log {
+    daily
+    rotate 7
+    copytruncate
+    compress
+    missingok
+    notifempty
+}
+EOF
+
+cat <<'EOF' > /etc/systemd/system/open-webui.service
+[Unit]
+Description=Open WebUI
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/root/start-open-webui.sh
+KillSignal=SIGTERM
+KillMode=mixed
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/open-webui.log
+StandardError=append:/var/log/open-webui.log
+Environment="PATH=/opt/open-webui-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<'EOF' > /etc/logrotate.d/open-webui
+/var/log/open-webui.log {
+    daily
+    rotate 7
+    copytruncate
+    compress
+    missingok
+    notifempty
+}
+EOF
+
+
 # rust
 echo "Installing Rust..."
 apt-get install -y -qq rustc cargo > /dev/null
@@ -261,6 +369,39 @@ echo "Installing Open WebUI $OPEN_WEBUI_VERSION..."
 # nginx
 echo "Installing nginx..."
 apt-get install -y -qq nginx > /dev/null
+# Site config; user data fills in the hostname, creates the self-signed cert and enables the site.
+cat <<'EOF' > /etc/nginx/sites-available/openwebui
+server {
+    listen 443 ssl http2;
+    server_name HOSTNAME_PLACEHOLDER;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!MEDIUM:!LOW:!aNULL:!NULL:!SHA;
+    ssl_prefer_server_ciphers on;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_tickets off;
+
+    ssl_certificate     /etc/ssl/certs/nginx-selfsigned.crt;
+    ssl_certificate_key /etc/ssl/private/nginx-selfsigned.key;
+
+    location /elb-check {
+        access_log off;
+        return 200 'ok';
+        add_header Content-Type text/plain;
+    }
+
+    # Proxy to 127.0.0.1:8080
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
 
 # Verify AWS CLI is installed and accessible
 if ! command -v aws &> /dev/null; then
