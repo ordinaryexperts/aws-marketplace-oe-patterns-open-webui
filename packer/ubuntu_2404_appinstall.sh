@@ -211,6 +211,160 @@ cat <<'EOF' > /etc/vllm/logging.json
 EOF
 chmod 644 /etc/vllm/logging.json
 
+# vLLM API key helper. Keeps the key out of the process list, the start scripts, the unit files,
+# user data and logs: it reaches vLLM (VLLM_API_KEY) and Open WebUI (OPENAI_API_KEY) only through
+# root-only env files that the units load with EnvironmentFile=.
+#   write VAR FILE  ExecStartPre of vllm.service and open-webui.service. Reads the SSM SecureString
+#                   named in /etc/oe/vllm-api-key-parameter-arn (VllmApiKeyParameterArn, written by
+#                   user data) with the instance role at every service start, and writes VAR=<key>
+#                   to FILE (600, in a 700 directory on tmpfs). No ARN: removes FILE.
+#   split-args      Boot time. Moves one --api-key in the custom vLLM args (stdin) to VLLM_API_KEY
+#                   in /root/vllm.env (600) and prints the remaining args. Args it can't move
+#                   safely are printed unchanged.
+# Never prints a key value; messages carry only paths, ARNs and counts.
+mkdir -p /etc/oe
+cat <<'EOF' > /usr/local/sbin/oe-vllm-api-key
+#!/usr/bin/python3
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+ARN_FILE = "/etc/oe/vllm-api-key-parameter-arn"
+VLLM_ENV = "/root/vllm.env"
+ARN_RE = re.compile(r"arn:aws[a-z0-9-]*:ssm:([a-z0-9-]+):\d{12}:parameter/[A-Za-z0-9_./-]+")
+PLAIN = re.compile(r"[A-Za-z0-9._~+/=:@%-]+")
+
+
+def log(msg):
+    print(f"oe-vllm-api-key: {msg}", file=sys.stderr, flush=True)
+
+
+def env_line(var, value):
+    # systemd EnvironmentFile= syntax; quote anything beyond plain token characters
+    if PLAIN.fullmatch(value):
+        return f"{var}={value}\n"
+    return '%s="%s"\n' % (var, value.replace("\\", "\\\\").replace('"', '\\"'))
+
+
+def usable(key):
+    return bool(key) and key.isprintable() and key == key.strip()
+
+
+def configured_arn():
+    try:
+        with open(ARN_FILE) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def write(var, path):
+    arn = configured_arn()
+    if not arn:
+        remove(path)
+        return 0
+    m = ARN_RE.fullmatch(arn)
+    if not m:
+        remove(path)
+        log(f"ERROR: {ARN_FILE} does not hold an SSM parameter ARN")
+        return 1
+    try:
+        r = subprocess.run(
+            ["aws", "ssm", "get-parameter", "--region", m.group(1), "--name", arn,
+             "--with-decryption", "--query", "Parameter.Value", "--output", "text"],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        r = None
+        err = type(e).__name__
+    else:
+        err = r.stderr.strip()
+    key = r.stdout.rstrip("\n") if r is not None and r.returncode == 0 else ""
+    if not usable(key):
+        remove(path)
+        log(f"ERROR: could not read a vLLM API key from {arn} ({err or 'empty or not one line'}). "
+            "The parameter must exist in that region; a SecureString encrypted with a "
+            "customer-managed KMS key needs kms:Decrypt on the instance role.")
+        return 1
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(path), 0o700)
+    tmp = path + ".tmp"
+    remove(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(env_line(var, key))
+    os.replace(tmp, path)
+    log(f"{var} set from {arn}")
+    return 0
+
+
+def split_args(args):
+    """(args to keep, the key or None, reason it was left)."""
+    try:
+        toks = shlex.split(args)
+    except ValueError:
+        return args, None, "the args have unbalanced quotes"
+    keys, rest, flags, i = [], [], 0, 0
+    while i < len(toks):
+        name, eq, value = toks[i].partition("=")
+        i += 1
+        if name not in ("--api-key", "--api_key"):
+            rest.append(toks[i - 1])
+            continue
+        flags += 1
+        if eq:
+            keys.append(value)
+        while not eq and i < len(toks) and not toks[i].startswith("-"):
+            keys.append(toks[i])
+            i += 1
+    if flags == 0:
+        return args, None, None
+    if flags != 1 or len(keys) != 1 or not usable(keys[0]):
+        return args, None, f"found {flags} --api-key options with {len(keys)} values; only a single key can move"
+    return shlex.join(rest), keys[0], None
+
+
+def split_args_cmd():
+    args = sys.stdin.read().rstrip("\n")
+    kept, key, reason = split_args(args)
+    if key is not None:
+        fd = os.open(VLLM_ENV, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(env_line("VLLM_API_KEY", key))
+        log(f"moved --api-key from the custom vLLM args to VLLM_API_KEY in {VLLM_ENV}")
+        if configured_arn():
+            log("VllmApiKeyParameterArn is set and takes precedence over that --api-key")
+    elif reason:
+        log(f"WARNING: --api-key left on the vLLM command line, visible in ps: {reason}. "
+            "Use VllmApiKeyParameterArn instead.")
+    sys.stdout.write(kept)
+    return 0
+
+
+def main(argv):
+    os.umask(0o077)
+    if len(argv) == 3 and argv[0] == "write":
+        return write(argv[1], argv[2])
+    if argv == ["split-args"]:
+        return split_args_cmd()
+    log("usage: oe-vllm-api-key write VAR FILE | split-args")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+EOF
+chmod 755 /usr/local/sbin/oe-vllm-api-key
+
 cat <<'EOF' > /etc/systemd/system/vllm.service
 [Unit]
 Description=vLLM
@@ -218,6 +372,7 @@ After=network.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/local/sbin/oe-vllm-api-key write VLLM_API_KEY /run/oe-patterns/vllm-api-key.env
 ExecStart=/root/start-vllm.sh
 KillSignal=SIGTERM
 KillMode=mixed
@@ -228,6 +383,7 @@ StandardError=append:/var/log/vllm.log
 Environment="PATH=/opt/open-webui-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment="VLLM_LOGGING_CONFIG_PATH=/etc/vllm/logging.json"
 EnvironmentFile=-/root/vllm.env
+EnvironmentFile=-/run/oe-patterns/vllm-api-key.env
 
 [Install]
 WantedBy=multi-user.target
@@ -251,6 +407,7 @@ After=network.target
 
 [Service]
 Type=simple
+ExecStartPre=-/usr/local/sbin/oe-vllm-api-key write OPENAI_API_KEY /run/oe-patterns/open-webui-api-key.env
 ExecStart=/root/start-open-webui.sh
 KillSignal=SIGTERM
 KillMode=mixed
@@ -259,6 +416,7 @@ RestartSec=3
 StandardOutput=append:/var/log/open-webui.log
 StandardError=append:/var/log/open-webui.log
 Environment="PATH=/opt/open-webui-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EnvironmentFile=-/run/oe-patterns/open-webui-api-key.env
 
 [Install]
 WantedBy=multi-user.target
