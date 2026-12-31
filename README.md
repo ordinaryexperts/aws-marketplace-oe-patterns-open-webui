@@ -2,6 +2,10 @@
 
 Deploy Open WebUI on AWS with vLLM backend for GPU-accelerated LLM inference.
 
+## Deploy with an AI agent
+
+AI coding agents (Claude Code, Codex, Kiro, Cursor and others) can deploy this stack for you. Point your agent at the [deploy guide](https://fossoncloud.com/deploy/open-webui/) ([Markdown](https://fossoncloud.com/deploy/open-webui/index.md)), or install the [FOSSonCloud agent skill](https://github.com/ordinaryexperts/fossoncloud-agent-skills) and ask: "Install Open WebUI on AWS". The only step you do yourself is subscribing on AWS Marketplace.
+
 ## Overview
 
 This pattern deploys Open WebUI with vLLM on AWS infrastructure, providing:
