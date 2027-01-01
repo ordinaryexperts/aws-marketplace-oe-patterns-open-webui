@@ -138,3 +138,35 @@ def api_key(config):
 def api_base_path(config):
     """Get Open WebUI API base path."""
     return config["api"]["base_path"]
+
+
+@pytest.fixture(scope="session")
+def run_on_instance(ssm_client, instance_id):
+    """Run a shell command on the stack's instance with SSM Run Command and return stdout.
+    For services that listen only on the instance (vLLM). Commands must not print secrets:
+    SSM keeps the output."""
+    import time
+
+    def run(command, timeout=60):
+        sent = ssm_client.send_command(
+            InstanceIds=[instance_id],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [command]},
+            TimeoutSeconds=max(timeout, 30),
+        )
+        command_id = sent["Command"]["CommandId"]
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(2)
+            try:
+                inv = ssm_client.get_command_invocation(CommandId=command_id, InstanceId=instance_id)
+            except ssm_client.exceptions.InvocationDoesNotExist:
+                continue
+            if inv["Status"] in ("Pending", "InProgress", "Delayed"):
+                continue
+            assert inv["Status"] == "Success", \
+                f"SSM command {inv['Status']}: {inv.get('StandardErrorContent', '')[:500]}"
+            return inv["StandardOutputContent"]
+        pytest.fail(f"SSM command {command_id} did not finish in {timeout}s")
+
+    return run

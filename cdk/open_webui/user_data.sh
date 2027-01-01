@@ -163,6 +163,8 @@ export ENABLE_SIGNUP=true
 # CORS security configuration - restrict to our domain only
 export CORS_ALLOW_ORIGIN=https://${Hostname}
 export WEBUI_URL=https://${Hostname}
+# only nginx, on this host, may set X-Forwarded-*
+export FORWARDED_ALLOW_IPS=127.0.0.1
 
 # Fetch and apply custom environment variables from SSM Parameter Store
 # --region: IMDS region detection is unreliable under systemd; timeout: SSM can't hang startup
@@ -188,7 +190,7 @@ else
   echo "No custom Open WebUI config parameter ARN provided"
 fi
 
-open-webui serve
+open-webui serve --host 127.0.0.1
 EOF
 
 systemctl enable open-webui.service

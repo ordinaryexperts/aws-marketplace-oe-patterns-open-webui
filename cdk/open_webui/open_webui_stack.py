@@ -250,7 +250,6 @@ class OpenWebuiStack(Stack):
                 "HfTokenParameterArn": self.hf_token_parameter_arn_param.value_as_string,
                 "HostedZoneName": dns.route_53_hosted_zone_name_param.value_as_string,
                 "Hostname": dns.hostname(),
-                "InstanceSecretName": Aws.STACK_NAME + "/instance/credentials",
                 "ModelName": Token.as_string(
                     Fn.condition_if(
                         self.model_override_exists_condition.logical_id,

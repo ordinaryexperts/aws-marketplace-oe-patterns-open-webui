@@ -20,43 +20,66 @@ class TestOpenWebUIHealth:
             "Open WebUI should be accessible via HTTPS"
 
     def test_health_endpoint(self, base_url, config):
-        """Test Open WebUI health check endpoint."""
+        """The ALB health check path: nginx answers it with plain-text 'ok'."""
         health_url = f"{base_url}{config['application']['health_endpoint']}"
         response = requests.get(health_url, timeout=10)
 
         assert response.status_code == 200, \
             f"Health check failed with status {response.status_code}"
+        assert response.text.strip() == config['application']['health_expected_response'], \
+            f"Health check returned unexpected body: {response.text[:100]!r}"
 
-        # Open WebUI's health endpoint returns JSON
-        data = response.json()
-        expected = config['application']['health_expected_response']
-        assert data.get("status") == expected or data == expected, \
-            f"Health check returned unexpected status: {data}"
-
-    def test_vllm_health_endpoint(self, base_url, config):
-        """Test vLLM health check endpoint."""
-        vllm_url = f"{base_url}{config['application']['vllm_health_endpoint']}"
-        response = requests.get(vllm_url, timeout=10)
+    def test_open_webui_health_endpoint(self, base_url, config):
+        """Open WebUI's own /health, proxied by nginx, returns {"status": true}."""
+        url = f"{base_url}{config['application']['open_webui_health_endpoint']}"
+        response = requests.get(url, timeout=10)
 
         assert response.status_code == 200, \
-            f"vLLM health check failed with status {response.status_code}"
+            f"Open WebUI health check failed with status {response.status_code}"
+        assert response.json() == {"status": True}, \
+            f"Open WebUI health returned: {response.text[:200]!r}"
 
-    def test_vllm_models_endpoint(self, base_url, config):
-        """Test vLLM models endpoint to verify model is loaded."""
-        models_url = f"{base_url}{config['application']['vllm_models_endpoint']}"
-        response = requests.get(models_url, timeout=10)
+    def test_vllm_health_endpoint(self, run_on_instance, config):
+        """vLLM listens only on the instance, so check its /health there (no API key needed)."""
+        port = config['application']['vllm_port']
+        path = config['application']['vllm_health_endpoint']
+        out = run_on_instance(
+            f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 10 http://127.0.0.1:{port}{path}"
+        )
+        assert out.strip() == "200", f"vLLM health on the instance returned {out.strip()!r}"
 
-        assert response.status_code == 200, \
-            f"vLLM models endpoint failed with status {response.status_code}"
-
-        data = response.json()
+    def test_vllm_models_endpoint(self, run_on_instance, config):
+        """vLLM on the instance lists the model. Uses the vLLM API key from the root-only env
+        files if the stack set one; only the model list is returned, never the key."""
+        port = config['application']['vllm_port']
+        path = config['application']['vllm_models_endpoint']
+        out = run_on_instance(
+            "set -a; "
+            "[ -r /root/vllm.env ] && . /root/vllm.env; "
+            "[ -r /run/oe-patterns/vllm-api-key.env ] && . /run/oe-patterns/vllm-api-key.env; "
+            "set +a; "
+            "if [ -n \"$VLLM_API_KEY\" ]; then AUTH=\"Authorization: Bearer $VLLM_API_KEY\"; else AUTH=\"X-No-Auth: 1\"; fi; "
+            f"curl -s --max-time 10 -H \"$AUTH\" http://127.0.0.1:{port}{path} "
+            "| jq -c '{data: [.data[] | {id, object}]}'"
+        )
+        data = json.loads(out)
         assert "data" in data, "Models response missing 'data' field"
         assert len(data["data"]) > 0, "No models loaded in vLLM"
-
-        # Verify model has required fields
         model = data["data"][0]
         assert "id" in model, "Model missing 'id' field"
         assert "object" in model, "Model missing 'object' field"
+
+    def test_vllm_not_exposed_publicly(self, base_url, config):
+        """vLLM's OpenAI API must not be reachable through the load balancer: it would bypass
+        Open WebUI's authentication. Its paths fall through to the Open WebUI app instead."""
+        url = f"{base_url}{config['application']['vllm_models_endpoint']}"
+        response = requests.get(url, timeout=10)
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        assert not (isinstance(data, dict) and isinstance(data.get("data"), list)), \
+            "vLLM's /v1/models is reachable through the load balancer"
 
     def test_response_time(self, base_url, config):
         """Test that Open WebUI responds within acceptable time."""
@@ -94,13 +117,12 @@ class TestOpenWebUIHealth:
             pytest.fail(f"SSL certificate validation failed: {e}")
 
     def test_security_headers(self, base_url):
-        """Test that important security headers are present."""
+        """nginx adds X-Content-Type-Options: nosniff to every proxied response."""
         response = requests.get(base_url, timeout=10)
         headers = response.headers
 
-        # Basic security headers
-        assert "X-Content-Type-Options" in headers, \
-            "X-Content-Type-Options header missing"
+        assert headers.get("X-Content-Type-Options") == "nosniff", \
+            f"X-Content-Type-Options is {headers.get('X-Content-Type-Options')!r}, expected 'nosniff'"
 
 
 class TestOpenWebUIInfrastructure:
@@ -142,13 +164,14 @@ class TestOpenWebUIInfrastructure:
             f"Instance is not running: {instance['State']['Name']}"
 
     def test_instance_has_gpu(self, instance_id, ec2_client):
-        """Verify instance has GPU (g6e instance type)."""
+        """Verify the instance type has an NVIDIA GPU (the stack allows g6 and g6e)."""
         response = ec2_client.describe_instances(InstanceIds=[instance_id])
-        instance = response["Reservations"][0]["Instances"][0]
+        instance_type = response["Reservations"][0]["Instances"][0]["InstanceType"]
 
-        instance_type = instance["InstanceType"]
-        assert instance_type.startswith("g6e."), \
-            f"Instance should be g6e type, got: {instance_type}"
+        info = ec2_client.describe_instance_types(InstanceTypes=[instance_type])
+        gpus = info["InstanceTypes"][0].get("GpuInfo", {}).get("Gpus", [])
+        assert any(g.get("Manufacturer") == "NVIDIA" for g in gpus), \
+            f"Instance type {instance_type} has no NVIDIA GPU"
 
     def test_instance_has_data_volume(self, instance_id, ec2_client):
         """Verify instance has data volume attached."""
