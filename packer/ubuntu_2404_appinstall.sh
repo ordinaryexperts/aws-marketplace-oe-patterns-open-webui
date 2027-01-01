@@ -519,7 +519,29 @@ echo "Installing Open WebUI dependencies..."
 apt-get -y -qq install build-essential libssl-dev zlib1g-dev \
         libbz2-dev libreadline-dev libsqlite3-dev curl git \
         libncursesw5-dev xz-utils tk-dev libxml2-dev \
-        libxmlsec1-dev libffi-dev liblzma-dev ffmpeg > /dev/null
+        libxmlsec1-dev libffi-dev liblzma-dev > /dev/null
+
+# ffmpeg: Open WebUI runs `ffprobe` and `ffmpeg` to check and convert audio for speech to text.
+# Ubuntu's ffmpeg 6.1 and its codec libraries are in universe, where security fixes ship only with
+# Ubuntu Pro, so the AMI scan blocks on them. Install a static FFmpeg release build (LGPL, links
+# only glibc) from BtbN/FFmpeg-Builds instead, pinned by sha256. BtbN keeps month-end autobuilds;
+# pin one of those and bump it with Open WebUI.
+FFMPEG_BUILD_TAG=autobuild-2026-12-31-12-43
+FFMPEG_BUILD=ffmpeg-n9.1-70-g8012bd6348-linux64-lgpl-9.1
+FFMPEG_SHA256=e5352dc8a9e09b6e5e5adba8b656b1e96ccfab76bfb95d978a476eb55faa17e1
+echo "Installing static FFmpeg $FFMPEG_BUILD..."
+FFMPEG_TMP=$(mktemp -d)
+curl -sSfL -o "$FFMPEG_TMP/ffmpeg.tar.xz" "https://github.com/BtbN/FFmpeg-Builds/releases/download/$FFMPEG_BUILD_TAG/$FFMPEG_BUILD.tar.xz" \
+    && echo "$FFMPEG_SHA256  $FFMPEG_TMP/ffmpeg.tar.xz" | sha256sum -c --quiet \
+    && tar -xJf "$FFMPEG_TMP/ffmpeg.tar.xz" -C "$FFMPEG_TMP" \
+    && install -m 755 "$FFMPEG_TMP/$FFMPEG_BUILD/bin/ffmpeg" "$FFMPEG_TMP/$FFMPEG_BUILD/bin/ffprobe" /usr/local/bin/ \
+    && install -D -m 644 "$FFMPEG_TMP/$FFMPEG_BUILD/LICENSE.txt" /usr/local/share/doc/ffmpeg/LICENSE.txt \
+    && /usr/local/bin/ffmpeg -nostdin -v error -f lavfi -i sine=d=1 -c:a aac -f mp4 "$FFMPEG_TMP/t.m4a" \
+    && /usr/local/bin/ffprobe -v error -show_streams -of json "$FFMPEG_TMP/t.m4a" | grep -q '"codec_tag_string": "mp4a"' \
+    && /usr/local/bin/ffmpeg -nostdin -v error -i "$FFMPEG_TMP/t.m4a" -vn -ar 16000 -ac 1 -b:a 32k -f mp3 "$FFMPEG_TMP/t.mp3" \
+    || { echo "ERROR: static FFmpeg install failed"; exit 1; }
+rm -rf "$FFMPEG_TMP"
+echo "ffmpeg: $(/usr/local/bin/ffmpeg -hide_banner -version | head -1)"
 
 echo "Installing Open WebUI $OPEN_WEBUI_VERSION..."
 /opt/open-webui-venv/bin/pip install --quiet open-webui==$OPEN_WEBUI_VERSION
@@ -582,6 +604,27 @@ if ! command -v cfn-signal &> /dev/null; then
     pip install --quiet --break-system-packages https://s3.amazonaws.com/cloudformation-examples/aws-cfn-bootstrap-py3-latest.tar.gz
 fi
 echo "CFN tools installed: $(which cfn-signal)"
+
+# Build-time tools from universe whose security fixes ship only with Ubuntu Pro, so the AMI scan
+# blocks on them, and nothing uses them at runtime: system pip and wheel (cfn-bootstrap is already
+# installed; the venv has its own pip from PyPI), the venv module's bundled wheels (the venv
+# exists), and collectd's optional mqtt/mongodb/grpc libraries (those plugins aren't used; apt's
+# autoremove keeps libgrpc29t64, so it is named).
+# python3-dev stays: vLLM and Triton compile against Python.h at runtime.
+export DEBIAN_FRONTEND=noninteractive
+apt-get -y -qq install python3-dev > /dev/null || { echo "ERROR: python3-dev install failed"; exit 1; }
+apt-get -y -qq purge python3-pip python3-wheel python3-pip-whl python3-setuptools-whl \
+    python3-venv python3.12-venv libmosquitto1 libmongoc-1.0-0t64 libbson-1.0-0t64 'libgrpc++1.51t64' libgrpc29t64 > /dev/null \
+    || { echo "ERROR: purging unused universe packages failed"; exit 1; }
+apt-get -y -qq autoremove --purge > /dev/null
+for p in ffmpeg libavcodec60 python3-pip python3-wheel python3-pip-whl libmosquitto1 libmongoc-1.0-0t64 'libgrpc++1.51t64' libgrpc29t64; do
+    if dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii'; then
+        echo "ERROR: $p is still installed"; exit 1
+    fi
+done
+for f in /usr/include/python3.12/Python.h /opt/open-webui-venv/bin/pip /usr/local/bin/cfn-signal; do
+    [ -e "$f" ] || { echo "ERROR: $f is missing after the purge"; exit 1; }
+done
 
 # post install steps
 echo "Downloading postinstall script..."
