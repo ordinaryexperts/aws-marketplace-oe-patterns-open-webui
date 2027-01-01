@@ -17,11 +17,13 @@ def test_ffmpeg_not_installed_from_apt():
             assert not re.search(r"\bffmpeg\b", line), line
 
 
-def test_static_ffmpeg_pinned_by_hash():
+def test_static_ffmpeg_and_ffprobe_pinned_by_hash():
+    # Open WebUI runs both ffprobe and ffmpeg (routers/audio)
     s = _script()
-    assert re.search(r"^IMAGEIO_FFMPEG_SHA256=[0-9a-f]{64}$", s, re.M)
-    assert 'sha256sum -c' in s
-    assert "install -m 755" in s and "/usr/local/bin/ffmpeg" in s
+    assert re.search(r"^FFMPEG_SHA256=[0-9a-f]{64}$", s, re.M)
+    assert re.search(r"^FFMPEG_BUILD_TAG=autobuild-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}$", s, re.M)
+    assert "sha256sum -c" in s
+    assert re.search(r'install -m 755 \S+/bin/ffmpeg" \S+/bin/ffprobe" /usr/local/bin/', s)
 
 
 def test_build_time_universe_packages_purged_before_postinstall():

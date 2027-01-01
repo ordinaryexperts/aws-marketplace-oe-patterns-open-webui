@@ -521,20 +521,25 @@ apt-get -y -qq install build-essential libssl-dev zlib1g-dev \
         libncursesw5-dev xz-utils tk-dev libxml2-dev \
         libxmlsec1-dev libffi-dev liblzma-dev > /dev/null
 
-# ffmpeg: Open WebUI runs the `ffmpeg` binary to convert audio for speech to text. Ubuntu's ffmpeg
-# 6.1 and its codec libraries are in universe, where security fixes ship only with Ubuntu Pro, so
-# the AMI scan blocks on them. Use the static ffmpeg from the imageio-ffmpeg wheel on PyPI instead
-# (pinned by hash; needs only glibc). Bump it with Open WebUI.
-IMAGEIO_FFMPEG_WHEEL=imageio_ffmpeg-0.8.2-py3-none-manylinux_2_28_x86_64.whl
-IMAGEIO_FFMPEG_SHA256=4749aa8d7c46c0c194373e97d0dba0b8cee66cd1c4fcea84a91ac37d46f79dc1
-echo "Installing static ffmpeg from $IMAGEIO_FFMPEG_WHEEL..."
+# ffmpeg: Open WebUI runs `ffprobe` and `ffmpeg` to check and convert audio for speech to text.
+# Ubuntu's ffmpeg 6.1 and its codec libraries are in universe, where security fixes ship only with
+# Ubuntu Pro, so the AMI scan blocks on them. Install a static FFmpeg release build (LGPL, links
+# only glibc) from BtbN/FFmpeg-Builds instead, pinned by sha256. BtbN keeps month-end autobuilds;
+# pin one of those and bump it with Open WebUI.
+FFMPEG_BUILD_TAG=autobuild-2026-12-31-12-43
+FFMPEG_BUILD=ffmpeg-n9.1-70-g8012bd6348-linux64-lgpl-9.1
+FFMPEG_SHA256=e5352dc8a9e09b6e5e5adba8b656b1e96ccfab76bfb95d978a476eb55faa17e1
+echo "Installing static FFmpeg $FFMPEG_BUILD..."
 FFMPEG_TMP=$(mktemp -d)
-curl -sSfL -o "$FFMPEG_TMP/$IMAGEIO_FFMPEG_WHEEL" "https://files.pythonhosted.org/packages/py3/i/imageio-ffmpeg/$IMAGEIO_FFMPEG_WHEEL" \
-    && echo "$IMAGEIO_FFMPEG_SHA256  $FFMPEG_TMP/$IMAGEIO_FFMPEG_WHEEL" | sha256sum -c --quiet \
-    && python3 -m zipfile -e "$FFMPEG_TMP/$IMAGEIO_FFMPEG_WHEEL" "$FFMPEG_TMP/x" \
-    && install -m 755 "$FFMPEG_TMP"/x/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v* /usr/local/bin/ffmpeg \
-    && /usr/local/bin/ffmpeg -nostdin -v error -f lavfi -i sine=d=1 -ar 16000 -ac 1 -b:a 32k -f mp3 "$FFMPEG_TMP/t.mp3" \
-    || { echo "ERROR: static ffmpeg install failed"; exit 1; }
+curl -sSfL -o "$FFMPEG_TMP/ffmpeg.tar.xz" "https://github.com/BtbN/FFmpeg-Builds/releases/download/$FFMPEG_BUILD_TAG/$FFMPEG_BUILD.tar.xz" \
+    && echo "$FFMPEG_SHA256  $FFMPEG_TMP/ffmpeg.tar.xz" | sha256sum -c --quiet \
+    && tar -xJf "$FFMPEG_TMP/ffmpeg.tar.xz" -C "$FFMPEG_TMP" \
+    && install -m 755 "$FFMPEG_TMP/$FFMPEG_BUILD/bin/ffmpeg" "$FFMPEG_TMP/$FFMPEG_BUILD/bin/ffprobe" /usr/local/bin/ \
+    && install -D -m 644 "$FFMPEG_TMP/$FFMPEG_BUILD/LICENSE.txt" /usr/local/share/doc/ffmpeg/LICENSE.txt \
+    && /usr/local/bin/ffmpeg -nostdin -v error -f lavfi -i sine=d=1 -c:a aac -f mp4 "$FFMPEG_TMP/t.m4a" \
+    && /usr/local/bin/ffprobe -v error -show_streams -of json "$FFMPEG_TMP/t.m4a" | grep -q '"codec_tag_string": "mp4a"' \
+    && /usr/local/bin/ffmpeg -nostdin -v error -i "$FFMPEG_TMP/t.m4a" -vn -ar 16000 -ac 1 -b:a 32k -f mp3 "$FFMPEG_TMP/t.mp3" \
+    || { echo "ERROR: static FFmpeg install failed"; exit 1; }
 rm -rf "$FFMPEG_TMP"
 echo "ffmpeg: $(/usr/local/bin/ffmpeg -hide_banner -version | head -1)"
 
