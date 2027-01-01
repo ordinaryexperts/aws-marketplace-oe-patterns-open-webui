@@ -519,7 +519,24 @@ echo "Installing Open WebUI dependencies..."
 apt-get -y -qq install build-essential libssl-dev zlib1g-dev \
         libbz2-dev libreadline-dev libsqlite3-dev curl git \
         libncursesw5-dev xz-utils tk-dev libxml2-dev \
-        libxmlsec1-dev libffi-dev liblzma-dev ffmpeg > /dev/null
+        libxmlsec1-dev libffi-dev liblzma-dev > /dev/null
+
+# ffmpeg: Open WebUI runs the `ffmpeg` binary to convert audio for speech to text. Ubuntu's ffmpeg
+# 6.1 and its codec libraries are in universe, where security fixes ship only with Ubuntu Pro, so
+# the AMI scan blocks on them. Use the static ffmpeg from the imageio-ffmpeg wheel on PyPI instead
+# (pinned by hash; needs only glibc). Bump it with Open WebUI.
+IMAGEIO_FFMPEG_WHEEL=imageio_ffmpeg-0.8.2-py3-none-manylinux_2_28_x86_64.whl
+IMAGEIO_FFMPEG_SHA256=4749aa8d7c46c0c194373e97d0dba0b8cee66cd1c4fcea84a91ac37d46f79dc1
+echo "Installing static ffmpeg from $IMAGEIO_FFMPEG_WHEEL..."
+FFMPEG_TMP=$(mktemp -d)
+curl -sSfL -o "$FFMPEG_TMP/$IMAGEIO_FFMPEG_WHEEL" "https://files.pythonhosted.org/packages/py3/i/imageio-ffmpeg/$IMAGEIO_FFMPEG_WHEEL" \
+    && echo "$IMAGEIO_FFMPEG_SHA256  $FFMPEG_TMP/$IMAGEIO_FFMPEG_WHEEL" | sha256sum -c --quiet \
+    && python3 -m zipfile -e "$FFMPEG_TMP/$IMAGEIO_FFMPEG_WHEEL" "$FFMPEG_TMP/x" \
+    && install -m 755 "$FFMPEG_TMP"/x/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v* /usr/local/bin/ffmpeg \
+    && /usr/local/bin/ffmpeg -nostdin -v error -f lavfi -i sine=d=1 -ar 16000 -ac 1 -b:a 32k -f mp3 "$FFMPEG_TMP/t.mp3" \
+    || { echo "ERROR: static ffmpeg install failed"; exit 1; }
+rm -rf "$FFMPEG_TMP"
+echo "ffmpeg: $(/usr/local/bin/ffmpeg -hide_banner -version | head -1)"
 
 echo "Installing Open WebUI $OPEN_WEBUI_VERSION..."
 /opt/open-webui-venv/bin/pip install --quiet open-webui==$OPEN_WEBUI_VERSION
@@ -582,6 +599,26 @@ if ! command -v cfn-signal &> /dev/null; then
     pip install --quiet --break-system-packages https://s3.amazonaws.com/cloudformation-examples/aws-cfn-bootstrap-py3-latest.tar.gz
 fi
 echo "CFN tools installed: $(which cfn-signal)"
+
+# Build-time tools from universe whose security fixes ship only with Ubuntu Pro, so the AMI scan
+# blocks on them, and nothing uses them at runtime: system pip and wheel (cfn-bootstrap is already
+# installed; the venv has its own pip from PyPI), the venv module's bundled wheels (the venv
+# exists), and collectd's recommended mqtt/mongodb/grpc libraries (those plugins aren't used).
+# python3-dev stays: vLLM and Triton compile against Python.h at runtime.
+export DEBIAN_FRONTEND=noninteractive
+apt-get -y -qq install python3-dev > /dev/null || { echo "ERROR: python3-dev install failed"; exit 1; }
+apt-get -y -qq purge python3-pip python3-wheel python3-pip-whl python3-setuptools-whl \
+    python3-venv python3.12-venv libmosquitto1 libmongoc-1.0-0t64 libbson-1.0-0t64 'libgrpc++1.51t64' > /dev/null \
+    || { echo "ERROR: purging unused universe packages failed"; exit 1; }
+apt-get -y -qq autoremove --purge > /dev/null
+for p in ffmpeg libavcodec60 python3-pip python3-wheel python3-pip-whl libmosquitto1 libmongoc-1.0-0t64 'libgrpc++1.51t64'; do
+    if dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii'; then
+        echo "ERROR: $p is still installed"; exit 1
+    fi
+done
+for f in /usr/include/python3.12/Python.h /opt/open-webui-venv/bin/pip /usr/local/bin/cfn-signal; do
+    [ -e "$f" ] || { echo "ERROR: $f is missing after the purge"; exit 1; }
+done
 
 # post install steps
 echo "Downloading postinstall script..."
