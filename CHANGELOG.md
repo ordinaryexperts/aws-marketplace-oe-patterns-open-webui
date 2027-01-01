@@ -1,5 +1,20 @@
 # Unreleased
 
+Planned as 1.4.0: a new parameter and a new AMI.
+
+* New optional `VllmApiKeyParameterArn` parameter: the ARN of an SSM SecureString holding an API key for vLLM. vLLM then requires the key on `/v1/*`, and Open WebUI is set up to send it. The key is read with the instance role every time `vllm.service` or `open-webui.service` starts, and reaches them only through root-only env files on tmpfs (`/run/oe-patterns`, mode 600). It is never on a command line, in a start script, unit file or user data, or in a log. If the key can't be read, vLLM does not start rather than start without it. See "vLLM API Key" in the README.
+* Fix: an `--api-key` in the custom vLLM args (`CustomVllmConfigParameterArn`), the only way to set a vLLM key before this release, was on the vLLM command line, where any local user on the instance could read it with `ps`, and in `/root/start-vllm.sh`. It was not logged (1.3.1 fixed that). Now, at boot, a single `--api-key <key>` is moved out of the custom args into `VLLM_API_KEY` in the root-only `/root/vllm.env`, so the same key keeps working with no change on your side. Several keys after one `--api-key`, or more than one `--api-key`, can't be moved: they stay on the command line, as before, and user data logs a warning. When the key is moved, the remaining custom args are re-quoted, so shell syntax such as `$VAR` in them is no longer expanded.
+* `/root/start-open-webui.sh` no longer has the Open WebUI secret key written into it. It reads `WEBUI_SECRET_KEY` from the root-only `/opt/oe/patterns/secrets.json` when the service starts.
+* AMI: adds `/usr/local/sbin/oe-vllm-api-key`, and `ExecStartPre=` plus `EnvironmentFile=` lines in `vllm.service` and `open-webui.service`. Ubuntu 24.04, NVIDIA driver, CUDA, vLLM 0.20.0 and Open WebUI 0.14.0 are unchanged.
+* Bump versioned AMI parameter to `AsgAmiIdv140`. Updating the stack replaces the instance.
+
+Upgrading:
+
+* If you pass `--api-key` in the custom vLLM args, you don't need to do anything: after the update the key works as before but is no longer visible in `ps`. To move to the new parameter, put the same key in an SSM SecureString, set `VllmApiKeyParameterArn` to its ARN, and remove `--api-key` from the custom vLLM config. Keep the key the same so Open WebUI's stored connection still matches (see the next point).
+* Open WebUI saves the key for its vLLM connection in its database the first time it starts, and ignores `OPENAI_API_KEY` after that. A new stack created with `VllmApiKeyParameterArn` needs no extra step. If you add a key to an existing stack that had none, or change the key, also enter it in Open WebUI under Admin Panel > Settings > Connections, on the connection to `http://127.0.0.1:8000/v1`. Until then Open WebUI lists no models.
+* To rotate a key set with `VllmApiKeyParameterArn`: update the SSM value, run `systemctl restart vllm` on the instance, and update the key in Admin Panel > Settings > Connections. The instance does not need replacing.
+* If you supply your own AMI through `AsgAmiIdv140`, it must be built from this release's packer script. An older AMI lacks the helper, and vLLM would start without the key.
+
 # 1.3.1
 
 Security hotfix: custom vLLM arguments were written to CloudWatch Logs.

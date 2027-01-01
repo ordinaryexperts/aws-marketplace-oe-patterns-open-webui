@@ -27,8 +27,8 @@ else:
     except:
         template_version = "CICD"
 
-AMI_ID="ami-0e10293cbb7afc0b0" # ordinary-experts-patterns-open-webui-1.3.1-20261226-0841 (dev AMI)
-NEXT_RELEASE_PREFIX="v131"
+AMI_ID="ami-086171e46c41c0bf2" # ordinary-experts-patterns-open-webui-1.4.0-dev-20261230-0806 (dev AMI)
+NEXT_RELEASE_PREFIX="v140"
 
 class OpenWebuiStack(Stack):
 
@@ -54,6 +54,15 @@ class OpenWebuiStack(Stack):
             "HfTokenParameterArn",
             default="",
             description="Optional: ARN of SSM Parameter Store Secure String containing a Hugging Face access token. Required for private or gated models (e.g. meta-llama/*, google/gemma-*). The token is only exposed to the vLLM process.",
+            allowed_pattern=r"^(arn:aws[a-z0-9-]*:ssm:[a-z0-9-]+:\d{12}:parameter/[A-Za-z0-9_.\-/]+)?$",
+            constraint_description="Must be empty or an SSM parameter ARN (arn:aws:ssm:<region>:<account>:parameter/<name>), where <name> contains only letters, numbers, and the characters _ . - /."
+        )
+
+        self.vllm_api_key_parameter_arn_param = CfnParameter(
+            self,
+            "VllmApiKeyParameterArn",
+            default="",
+            description="Optional: ARN of SSM Parameter Store Secure String containing an API key for vLLM. When set, vLLM requires the key and Open WebUI is configured to send it. The key is read at each service start and is never on a command line or in logs.",
             allowed_pattern=r"^(arn:aws[a-z0-9-]*:ssm:[a-z0-9-]+:\d{12}:parameter/[A-Za-z0-9_.\-/]+)?$",
             constraint_description="Must be empty or an SSM parameter ARN (arn:aws:ssm:<region>:<account>:parameter/<name>), where <name> contains only letters, numbers, and the characters _ . - /."
         )
@@ -103,6 +112,12 @@ class OpenWebuiStack(Stack):
             self,
             "HfTokenParameterArnCondition",
             expression=Fn.condition_not(Fn.condition_equals(self.hf_token_parameter_arn_param.value, ""))
+        )
+
+        self.vllm_api_key_parameter_arn_condition = CfnCondition(
+            self,
+            "VllmApiKeyParameterArnCondition",
+            expression=Fn.condition_not(Fn.condition_equals(self.vllm_api_key_parameter_arn_param.value, ""))
         )
 
         # vpc
@@ -180,6 +195,20 @@ class OpenWebuiStack(Stack):
             Aws.NO_VALUE,
         )
 
+        # Only apply the vLLM API key policy if the parameter ARN is provided
+        asg_read_vllm_api_key_policy = Fn.condition_if(
+            self.vllm_api_key_parameter_arn_condition.logical_id,
+            {
+                "PolicyDocument": aws_iam.PolicyDocument(statements=[
+                    aws_iam.PolicyStatement(
+                        effect=aws_iam.Effect.ALLOW,
+                        actions=["ssm:GetParameter"],
+                        resources=[self.vllm_api_key_parameter_arn_param.value_as_string])]),
+                "PolicyName": "AllowReadVllmApiKeyParameter",
+            },
+            Aws.NO_VALUE,
+        )
+
         with open("open_webui/user_data.sh") as f:
             user_data = f.read()
         asg = Asg(
@@ -189,7 +218,8 @@ class OpenWebuiStack(Stack):
                 asg_read_secret_policy,
                 asg_read_open_webui_config_policy,
                 asg_read_vllm_config_policy,
-                asg_read_hf_token_policy
+                asg_read_hf_token_policy,
+                asg_read_vllm_api_key_policy
             ],
             allowed_instance_types = [
                 "g6.xlarge",
@@ -228,7 +258,8 @@ class OpenWebuiStack(Stack):
                         self.model_param.value_as_string
                     )
                 ),
-                "SecretArn": secret.secret_arn()
+                "SecretArn": secret.secret_arn(),
+                "VllmApiKeyParameterArn": self.vllm_api_key_parameter_arn_param.value_as_string
             },
             vpc = vpc
         )
@@ -322,7 +353,8 @@ class OpenWebuiStack(Stack):
                 "Parameters": [
                     self.custom_open_webui_config_parameter_arn_param.logical_id,
                     self.custom_vllm_config_parameter_arn_param.logical_id,
-                    self.hf_token_parameter_arn_param.logical_id
+                    self.hf_token_parameter_arn_param.logical_id,
+                    self.vllm_api_key_parameter_arn_param.logical_id
                 ]
             }
         ]
@@ -354,6 +386,9 @@ class OpenWebuiStack(Stack):
                     },
                     self.hf_token_parameter_arn_param.logical_id: {
                         "default": "Hugging Face Token SSM Parameter ARN"
+                    },
+                    self.vllm_api_key_parameter_arn_param.logical_id: {
+                        "default": "vLLM API Key SSM Parameter ARN"
                     },
                     **alb.metadata_parameter_labels(),
                     **asg.metadata_parameter_labels(),
