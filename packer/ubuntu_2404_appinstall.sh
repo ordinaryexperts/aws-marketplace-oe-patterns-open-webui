@@ -1,7 +1,7 @@
-SCRIPT_VERSION=1.12.0
+SCRIPT_VERSION=1.16.1
 SCRIPT_PREINSTALL=ubuntu_2204_2404_preinstall.sh
 SCRIPT_POSTINSTALL=ubuntu_2204_2404_postinstall.sh
-OPEN_WEBUI_VERSION=0.14.0
+OPEN_WEBUI_VERSION=0.14.3
 PYTHON_VERSION=3.12
 
 # preinstall steps
@@ -554,6 +554,10 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Open WebUI 0.14.2+ uses the scheme for Secure cookies and browser session binding
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_hide_header X-Content-Type-Options;
+        add_header X-Content-Type-Options nosniff always;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";

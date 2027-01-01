@@ -27,7 +27,7 @@ else:
     except:
         template_version = "CICD"
 
-AMI_ID="ami-086171e46c41c0bf2" # ordinary-experts-patterns-open-webui-1.4.0-dev-20261230-0806 (dev AMI)
+AMI_ID="ami-06d2d7ba9b0cbd977" # ordinary-experts-patterns-open-webui-1.4.0-dev-20270101-0202 (dev AMI)
 NEXT_RELEASE_PREFIX="v140"
 
 class OpenWebuiStack(Stack):
@@ -250,7 +250,6 @@ class OpenWebuiStack(Stack):
                 "HfTokenParameterArn": self.hf_token_parameter_arn_param.value_as_string,
                 "HostedZoneName": dns.route_53_hosted_zone_name_param.value_as_string,
                 "Hostname": dns.hostname(),
-                "InstanceSecretName": Aws.STACK_NAME + "/instance/credentials",
                 "ModelName": Token.as_string(
                     Fn.condition_if(
                         self.model_override_exists_condition.logical_id,
