@@ -30,7 +30,7 @@ def test_build_time_universe_packages_purged_before_postinstall():
     s = _script()
     purge = s.index("purge python3-pip python3-wheel python3-pip-whl")
     assert purge < s.index('./"$SCRIPT_POSTINSTALL"')
-    for pkg in ("python3-venv", "python3.12-venv", "libmosquitto1", "libmongoc-1.0-0t64", "libgrpc++1.51t64"):
+    for pkg in ("python3-venv", "python3.12-venv", "libmosquitto1", "libmongoc-1.0-0t64", "libgrpc++1.51t64", "libgrpc29t64"):
         assert pkg in s[purge:purge + 400], pkg
     # vLLM/Triton compile against Python.h at runtime, so python3-dev must survive autoremove
     assert s.index("install python3-dev") < s.index("autoremove --purge")

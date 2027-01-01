@@ -608,15 +608,16 @@ echo "CFN tools installed: $(which cfn-signal)"
 # Build-time tools from universe whose security fixes ship only with Ubuntu Pro, so the AMI scan
 # blocks on them, and nothing uses them at runtime: system pip and wheel (cfn-bootstrap is already
 # installed; the venv has its own pip from PyPI), the venv module's bundled wheels (the venv
-# exists), and collectd's recommended mqtt/mongodb/grpc libraries (those plugins aren't used).
+# exists), and collectd's optional mqtt/mongodb/grpc libraries (those plugins aren't used; apt's
+# autoremove keeps libgrpc29t64, so it is named).
 # python3-dev stays: vLLM and Triton compile against Python.h at runtime.
 export DEBIAN_FRONTEND=noninteractive
 apt-get -y -qq install python3-dev > /dev/null || { echo "ERROR: python3-dev install failed"; exit 1; }
 apt-get -y -qq purge python3-pip python3-wheel python3-pip-whl python3-setuptools-whl \
-    python3-venv python3.12-venv libmosquitto1 libmongoc-1.0-0t64 libbson-1.0-0t64 'libgrpc++1.51t64' > /dev/null \
+    python3-venv python3.12-venv libmosquitto1 libmongoc-1.0-0t64 libbson-1.0-0t64 'libgrpc++1.51t64' libgrpc29t64 > /dev/null \
     || { echo "ERROR: purging unused universe packages failed"; exit 1; }
 apt-get -y -qq autoremove --purge > /dev/null
-for p in ffmpeg libavcodec60 python3-pip python3-wheel python3-pip-whl libmosquitto1 libmongoc-1.0-0t64 'libgrpc++1.51t64'; do
+for p in ffmpeg libavcodec60 python3-pip python3-wheel python3-pip-whl libmosquitto1 libmongoc-1.0-0t64 'libgrpc++1.51t64' libgrpc29t64; do
     if dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii'; then
         echo "ERROR: $p is still installed"; exit 1
     fi
