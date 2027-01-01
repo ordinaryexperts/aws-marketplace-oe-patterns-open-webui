@@ -2,6 +2,7 @@ SCRIPT_VERSION=1.16.1
 SCRIPT_PREINSTALL=ubuntu_2204_2404_preinstall.sh
 SCRIPT_POSTINSTALL=ubuntu_2204_2404_postinstall.sh
 OPEN_WEBUI_VERSION=0.14.3
+VLLM_VERSION=0.36.0
 PYTHON_VERSION=3.12
 
 # preinstall steps
@@ -171,12 +172,13 @@ EOF
 # Static service files. user data writes the start scripts they run, then enables and starts
 # the services. Kept here, not in user data, which EC2 caps at 16384 bytes.
 # vLLM logging config (VLLM_LOGGING_CONFIG_PATH in vllm.service). Same handler and format as
-# vLLM's built-in default, plus one change: the vllm.entrypoints.utils logger is raised to
-# WARNING. At INFO that logger prints every non-default CLI argument at startup
-# ("non-default args: {...}"), including the values of --api-key and --hf-token, into
-# /var/log/vllm.log, which is shipped to CloudWatch Logs. It logs nothing else at INFO. The
-# CloudWatch agent config above also drops that line from vllm.log, in case a future vLLM moves
-# it to another logger.
+# vLLM's built-in default (vllm/logger.py DEFAULT_LOGGING_CONFIG, 0.36.0), plus one change: the
+# logger that prints every non-default CLI argument at startup ("non-default args: {...}") is
+# raised to WARNING. That line goes to /var/log/vllm.log, which is shipped to CloudWatch Logs;
+# vLLM redacts only api_key and hf_token in it, and custom args can hold other secrets. The logger
+# is vllm.entrypoints.common.startup from vLLM 0.33 (vllm.entrypoints.utils up to 0.22), and it
+# logs nothing else at INFO. Re-check the name when bumping vLLM. The CloudWatch agent config
+# above also drops that line from vllm.log, in case vLLM moves it to another logger again.
 mkdir -p /etc/vllm
 cat <<'EOF' > /etc/vllm/logging.json
 {
@@ -184,9 +186,10 @@ cat <<'EOF' > /etc/vllm/logging.json
   "disable_existing_loggers": false,
   "formatters": {
     "vllm": {
-      "class": "vllm.logging_utils.NewLineFormatter",
+      "()": "vllm.logging_utils.NewLineFormatter",
       "datefmt": "%m-%d %H:%M:%S",
-      "format": "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s"
+      "format": "(%(vllm_process_name)s pid=%(process)d) %(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s",
+      "log_level": "INFO"
     }
   },
   "handlers": {
@@ -203,7 +206,7 @@ cat <<'EOF' > /etc/vllm/logging.json
       "level": "INFO",
       "propagate": false
     },
-    "vllm.entrypoints.utils": {
+    "vllm.entrypoints.common.startup": {
       "level": "WARNING"
     }
   }
@@ -380,7 +383,7 @@ Restart=always
 RestartSec=3
 StandardOutput=append:/var/log/vllm.log
 StandardError=append:/var/log/vllm.log
-Environment="PATH=/opt/open-webui-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="PATH=/opt/vllm-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment="VLLM_LOGGING_CONFIG_PATH=/etc/vllm/logging.json"
 EnvironmentFile=-/root/vllm.env
 EnvironmentFile=-/run/oe-patterns/vllm-api-key.env
@@ -493,17 +496,32 @@ apt-get update -qq
 echo "Installing cuDNN..."
 apt-get -y install cudnn cudnn-cuda-13 > /dev/null
 
-# Python virtual environment (using system Python 3.12 from Ubuntu 24.04)
+# Python virtual environments (system Python 3.12 from Ubuntu 24.04). vLLM and Open WebUI each
+# get their own: Open WebUI pins exact versions of shared packages (fastapi, transformers, ...)
+# that conflict with vLLM's requirements, and in one venv whichever installed last won.
 echo "Installing python3-venv package..."
 apt-get install -y -qq python3-venv > /dev/null
-echo "Setting up Python virtual environment..."
 python3 --version  # Should be 3.12.x on Ubuntu 24.04
-python3 -m venv /opt/open-webui-venv
-echo "Installing Python packages (flashinfer, vllm, huggingface_hub)..."
-/opt/open-webui-venv/bin/pip install --quiet --upgrade pip
-/opt/open-webui-venv/bin/pip install --quiet huggingface_hub
-/opt/open-webui-venv/bin/pip install --quiet flashinfer-python
-/opt/open-webui-venv/bin/pip install --quiet vllm==0.20.0
+echo "Installing vLLM $VLLM_VERSION in /opt/vllm-venv..."
+python3 -m venv /opt/vllm-venv
+/opt/vllm-venv/bin/pip install --quiet --upgrade pip
+/opt/vllm-venv/bin/pip install --quiet vllm==$VLLM_VERSION || { echo "ERROR: vLLM install failed"; exit 1; }
+/opt/vllm-venv/bin/pip check || { echo "ERROR: vLLM venv has conflicting requirements"; exit 1; }
+# The vllm CLI (even --version) needs a GPU it can see, and the driver built above is for the
+# new kernel, not the one this build runs on: check the installed version instead.
+[ "$(/opt/vllm-venv/bin/python -c 'import importlib.metadata as m; print(m.version("vllm"))')" = "$VLLM_VERSION" ] \
+    || { echo "ERROR: vLLM $VLLM_VERSION is not installed"; exit 1; }
+# The PyPI wheel is built with CUDA 13.2 and runs on torch's CUDA 13.0 runtime and the 580 driver
+# (CUDA minor version compatibility). Load its core kernels so a missing runtime symbol fails here.
+/opt/vllm-venv/bin/python - <<'PY' || { echo "ERROR: vLLM CUDA kernels do not load"; exit 1; }
+import importlib, importlib.util, torch
+names = [n for n in ("_C", "_C_stable_libtorch", "_moe_C", "_moe_C_stable_libtorch", "cumem_allocator")
+         if importlib.util.find_spec("vllm." + n)]
+assert names, "no vLLM CUDA kernel modules found"
+for n in names:
+    importlib.import_module("vllm." + n)
+print(f"torch {torch.__version__} (CUDA {torch.version.cuda}); vLLM kernels load: {' '.join(names)}")
+PY
 
 # NOTE: Model pre-downloading has been removed from AMI build
 # Models will be downloaded directly to NVMe instance store on first boot
@@ -543,8 +561,29 @@ curl -sSfL -o "$FFMPEG_TMP/ffmpeg.tar.xz" "https://github.com/BtbN/FFmpeg-Builds
 rm -rf "$FFMPEG_TMP"
 echo "ffmpeg: $(/usr/local/bin/ffmpeg -hide_banner -version | head -1)"
 
-echo "Installing Open WebUI $OPEN_WEBUI_VERSION..."
-/opt/open-webui-venv/bin/pip install --quiet open-webui==$OPEN_WEBUI_VERSION
+# Open WebUI. torch is pinned to vLLM's version, whose CUDA runtime (13.0) matches the 580
+# driver; left alone, pip picks the newest torch, built for a newer CUDA than the driver.
+TORCH_VERSION=$(/opt/vllm-venv/bin/python -c 'import importlib.metadata as m; print(m.version("torch"))')
+echo "Installing Open WebUI $OPEN_WEBUI_VERSION (torch $TORCH_VERSION) in /opt/open-webui-venv..."
+python3 -m venv /opt/open-webui-venv
+/opt/open-webui-venv/bin/pip install --quiet --upgrade pip
+/opt/open-webui-venv/bin/pip install --quiet open-webui==$OPEN_WEBUI_VERSION "torch==$TORCH_VERSION" \
+    || { echo "ERROR: Open WebUI install failed"; exit 1; }
+# Open WebUI pins exact versions. These replace pinned versions that have fixed CVEs (AMI scan
+# REVIEW findings); datasets 4.0.0 caps fsspec below the fixed release. Drop an entry once
+# Open WebUI's own pin reaches it. pip check may then report only these packages.
+OPEN_WEBUI_OVERRIDES="cryptography==51.0.1 pyarrow==27.0.0 transformers==5.27.1 pypdf==7.4.2 datasets==5.2.0 fsspec==2026.9.0"
+/opt/open-webui-venv/bin/pip install --quiet $OPEN_WEBUI_OVERRIDES "torch==$TORCH_VERSION" 2>&1 \
+    | grep -v -e "dependency resolver does not currently take into account" -e "^open-webui $OPEN_WEBUI_VERSION requires "
+[ "${PIPESTATUS[0]}" -eq 0 ] || { echo "ERROR: Open WebUI package overrides failed"; exit 1; }
+OVERRIDE_NAMES=$(for o in $OPEN_WEBUI_OVERRIDES; do echo "${o%%==*}"; done | paste -sd'|')
+PIP_CHECK=$(/opt/open-webui-venv/bin/pip check 2>&1)
+UNEXPECTED=$(grep -v -E "^open-webui $OPEN_WEBUI_VERSION has requirement ($OVERRIDE_NAMES)==" <<< "$PIP_CHECK" | grep -v '^No broken requirements found')
+if [ -n "$UNEXPECTED" ]; then
+    echo "ERROR: Open WebUI venv has conflicting requirements:"; echo "$UNEXPECTED"; exit 1
+fi
+/opt/open-webui-venv/bin/python -c 'import open_webui, pypdf, transformers, sentence_transformers, datasets' \
+    || { echo "ERROR: Open WebUI venv imports failed"; exit 1; }
 
 # nginx
 echo "Installing nginx..."
@@ -622,7 +661,7 @@ for p in ffmpeg libavcodec60 python3-pip python3-wheel python3-pip-whl libmosqui
         echo "ERROR: $p is still installed"; exit 1
     fi
 done
-for f in /usr/include/python3.12/Python.h /opt/open-webui-venv/bin/pip /usr/local/bin/cfn-signal; do
+for f in /usr/include/python3.12/Python.h /opt/open-webui-venv/bin/pip /opt/vllm-venv/bin/vllm /usr/local/bin/cfn-signal; do
     [ -e "$f" ] || { echo "ERROR: $f is missing after the purge"; exit 1; }
 done
 

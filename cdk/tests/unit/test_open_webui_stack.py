@@ -99,8 +99,8 @@ def test_lambda_runtimes_are_supported():
 
 def test_versioned_ami_parameter():
     t = synth().to_json()
-    assert "AsgAmiIdv140" in t["Parameters"]
-    assert "AsgAmiIdv131" not in t["Parameters"]
+    assert "AsgAmiIdv150" in t["Parameters"]
+    assert "AsgAmiIdv140" not in t["Parameters"]
 
 
 def test_log_group_retention():
