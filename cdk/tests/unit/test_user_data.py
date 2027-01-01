@@ -96,9 +96,13 @@ def test_user_data_is_valid_bash_after_substitution():
     subprocess.run(["bash", "-n"], input=s, text=True, check=True)
 
 
-def test_environment_file_only_in_vllm_unit():
-    assert "EnvironmentFile=-/root/vllm.env" in _ami_file("/etc/systemd/system/vllm.service")
-    assert "EnvironmentFile" not in _ami_file("/etc/systemd/system/open-webui.service")
+def test_unit_environment_files():
+    # vLLM: HF token and a moved custom --api-key (boot), then the VllmApiKeyParameterArn key
+    # (each start), which wins because it is loaded last. Open WebUI only gets the API key.
+    vllm = [l for l in _ami_file("/etc/systemd/system/vllm.service").splitlines() if l.startswith("EnvironmentFile")]
+    assert vllm == ["EnvironmentFile=-/root/vllm.env", "EnvironmentFile=-/run/oe-patterns/vllm-api-key.env"]
+    owui = [l for l in _ami_file("/etc/systemd/system/open-webui.service").splitlines() if l.startswith("EnvironmentFile")]
+    assert owui == ["EnvironmentFile=-/run/oe-patterns/open-webui-api-key.env"]
 
 
 def test_static_files_live_in_the_ami_not_user_data():
@@ -230,7 +234,7 @@ def test_vllm_logging_config_drops_non_default_args_line_only():
 
 
 def test_secrets_json_is_root_only(tmp_path):
-    block = _block("mkdir -p /opt/oe/patterns", "WEBUI_SECRET_KEY=$(")
+    block = _block("mkdir -p /opt/oe/patterns", "# vLLM API key")
     d = tmp_path / "patterns"
     block = block.replace("/opt/oe/patterns", str(d))
     block = block.replace("${SecretArn}", "arn:x").replace("${AWS::Region}", "us-east-1")

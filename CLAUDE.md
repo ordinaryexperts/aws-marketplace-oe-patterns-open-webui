@@ -115,6 +115,7 @@ The stack uses CloudFormation parameters extensively (see `CfnParameter` calls i
 - `CustomOpenWebuiConfigParameterArn` - Optional SSM Parameter ARN for custom Open WebUI config
 - `CustomVllmConfigParameterArn` - Optional SSM Parameter ARN for custom vLLM config
 - `HfTokenParameterArn` - Optional SSM SecureString Parameter ARN holding a Hugging Face access token, for private/gated models (e.g. `meta-llama/*`, `google/gemma-*`); read at boot into a root-only env file consumed only by the vLLM systemd unit
+- `VllmApiKeyParameterArn` - Optional SSM SecureString Parameter ARN holding a vLLM API key; read by `oe-vllm-api-key` (AMI) as `ExecStartPre` of both units at every start into root-only env files in `/run/oe-patterns`
 - `DnsHostname` / `DnsRoute53HostedZoneName` - DNS configuration
 - `AlbCertificateArn` - ACM certificate for HTTPS
 - `AlbIngressCidr` - IP ranges allowed to access the site
@@ -158,7 +159,7 @@ The ASG is configured as a singleton (`singleton=True`), meaning it maintains ex
 The `case` statement in `user_data.sh` that selects vLLM's `--tool-call-parser` matches `Qwen/*` as well as any model name containing `qwen3` (pattern `*[Qq]wen3*`), so a fine-tuned model like `org/my-qwen3-8b` supplied via `ModelOverride` still gets the `hermes` parser.
 
 ### Conditional SSM-Read IAM Policies
-The three conditional IAM policies that let the instance role read optional SSM parameters (`CustomOpenWebuiConfigParameterArn`, `CustomVllmConfigParameterArn`, `HfTokenParameterArn`) are passed into the `Asg` construct via `additional_iam_role_policies` as `Fn.condition_if(...)` (`Fn::If`) entries, rather than applied afterward as positional `Policies.N` property overrides on the synthesized role.
+The four conditional IAM policies that let the instance role read optional SSM parameters (`CustomOpenWebuiConfigParameterArn`, `CustomVllmConfigParameterArn`, `HfTokenParameterArn`, `VllmApiKeyParameterArn`) are passed into the `Asg` construct via `additional_iam_role_policies` as `Fn.condition_if(...)` (`Fn::If`) entries, rather than applied afterward as positional `Policies.N` property overrides on the synthesized role.
 
 ### User Data Size Limit
 EC2 rejects user data over 16384 bytes, counted after CloudFormation substitutes the parameters, and the cdk-common Asg prepends its own scripts. Static files (systemd units, logrotate configs, the nginx site with `HOSTNAME_PLACEHOLDER`, `/etc/vllm/logging.json`) belong in the packer script, not `user_data.sh`. `test_rendered_user_data_fits_ec2_limit_with_long_inputs` keeps 1 KB of headroom with long inputs.
@@ -167,10 +168,17 @@ EC2 rejects user data over 16384 bytes, counted after CloudFormation substitutes
 The AMI installs the NVIDIA driver from Ubuntu's archive (`linux-modules-nvidia-580-open-aws`, `nvidia-headless-no-dkms-580-open`, `nvidia-utils-580`): precompiled modules that track the `linux-aws` kernel. It installs only `cuda-toolkit-13-0` from NVIDIA's local installer, never the `cuda` metapackage, which pulls NVIDIA's DKMS driver; 580.95.05 doesn't compile on the 7.0 kernel. `/etc/apt/preferences.d/nvidia-driver-from-ubuntu` pins NVIDIA's same-named driver packages to -1. The end of the packer script fails the build if the boot kernel's module version differs from `libnvidia-compute-580`.
 
 ### Secrets Never Reach Logs
-`cloud-init-output.log`, `/var/log/vllm.log` and the other agent-shipped files go to CloudWatch Logs, so never print secret values in user data (no `set -x`; custom vLLM args are logged only as a word count). vLLM's startup `non-default args: {...}` dump (logger `vllm.entrypoints.utils`) is turned off by `/etc/vllm/logging.json` (baked into the AMI; `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`), and the CloudWatch agent config in the packer script also excludes that line from `vllm.log`. Re-check both when bumping vLLM. Secret files (`/opt/oe/patterns/secrets.json`, `/root/vllm.env`, `/root/start-*.sh`) are root-only.
+`cloud-init-output.log`, `/var/log/vllm.log` and the other agent-shipped files go to CloudWatch Logs, so never print secret values in user data (no `set -x`; custom vLLM args are logged only as a word count). vLLM's startup `non-default args: {...}` dump (logger `vllm.entrypoints.utils`) is turned off by `/etc/vllm/logging.json` (baked into the AMI; `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`), and the CloudWatch agent config in the packer script also excludes that line from `vllm.log`. Re-check both when bumping vLLM. Secret files (`/opt/oe/patterns/secrets.json`, `/root/vllm.env`, `/run/oe-patterns/*.env`) are root-only, and `/root/start-*.sh` are root-only too.
+
+### vLLM API Key Path
+No secret value goes on a command line, into a start script or unit file, or into user data. The vLLM API key (`VllmApiKeyParameterArn`) is fetched by `/usr/local/sbin/oe-vllm-api-key write VAR FILE`, the `ExecStartPre` of `vllm.service` (fails closed) and `open-webui.service` (`-` prefix, non-fatal); user data only writes the ARN to `/etc/oe/vllm-api-key-parameter-arn`. A legacy `--api-key` in custom vLLM args is moved at boot by `oe-vllm-api-key split-args` into `/root/vllm.env`. `vllm.service` loads `/root/vllm.env` then `/run/oe-patterns/vllm-api-key.env`, so the parameter wins. `start-open-webui.sh` reads `WEBUI_SECRET_KEY` from `secrets.json` at start. Open WebUI persists its connection key in its DB at first start (`Config.seed_defaults`), so `OPENAI_API_KEY` only matters on a fresh data volume. For the leak check, pass `--extra-env '/root/vllm.env' --extra-env '/run/oe-patterns/*.env'`.
+
+### nginx and Open WebUI
+nginx (AMI, `/etc/nginx/sites-available/openwebui`) terminates the ALB's HTTPS and proxies everything to Open WebUI on `127.0.0.1:8080` (`open-webui serve --host 127.0.0.1`, `FORWARDED_ALLOW_IPS=127.0.0.1`). It must send `X-Forwarded-Proto`: from 0.14.2 Open WebUI marks auth cookies Secure and binds browser sessions only when the request scheme is https. It also adds `X-Content-Type-Options: nosniff`. vLLM (port 8000) is not behind the ALB: `/v1/*` and `/health` through the site are answered by Open WebUI.
 
 ### Health Checks
-- ALB health check: `/elb-check` endpoint (returns 200 OK)
+- ALB health check: `/elb-check` endpoint (nginx returns plain-text `ok`)
+- Integration tests (`test/integration`): the vLLM checks run on the instance over SSM Run Command; `test_vllm_not_exposed_publicly` asserts vLLM's API is not reachable through the ALB. Authenticated tests need `OPENWEBUI_API_KEY`; API keys are off by default (Admin Settings > General > Enable API Keys), and from 0.14.2 creating one needs a sign-in within the last five minutes.
 - Instance readiness: User data script waits for both Open WebUI and vLLM (`/health`, which needs no API key) to respond before signaling success
 
 ## Git Workflow
@@ -184,7 +192,7 @@ The AMI installs the NVIDIA driver from Ubuntu's archive (`linux-modules-nvidia-
 Defined in `cdk/requirements.txt`:
 - `aws-cdk-lib==2.225.0`
 - `constructs>=10.0.0,<11.0.0`
-- `oe-patterns-cdk-common@4.5.2` (from GitHub, contains reusable constructs)
+- `oe-patterns-cdk-common@4.12.0` (from GitHub, contains reusable constructs)
 
 ### Docker Base Image
 The devenv service builds from `ordinaryexperts/aws-marketplace-patterns-devenv` (version specified in Dockerfile), which contains CDK, Python, AWS CLI, and other tools.

@@ -83,7 +83,7 @@ def test_instance_role_policy_order():
     assert names == ["AllowStreamMetricsToCloudWatch", "AllowDescribeAutoScaling",
                      "AllowStreamLogsToCloudWatch", "AllowAttachVolume", "AllowReadSecret",
                      "AllowReadOpenWebuiConfigParameter", "AllowReadVllmConfigParameter",
-                     "AllowReadHfTokenParameter"]
+                     "AllowReadHfTokenParameter", "AllowReadVllmApiKeyParameter"]
 
 
 def test_instance_role_arn_output():
@@ -99,8 +99,8 @@ def test_lambda_runtimes_are_supported():
 
 def test_versioned_ami_parameter():
     t = synth().to_json()
-    assert "AsgAmiIdv131" in t["Parameters"]
-    assert "AsgAmiIdv130" not in t["Parameters"]
+    assert "AsgAmiIdv140" in t["Parameters"]
+    assert "AsgAmiIdv131" not in t["Parameters"]
 
 
 def test_log_group_retention():
@@ -122,11 +122,47 @@ def test_rendered_user_data_fits_ec2_limit_with_long_inputs():
     long_values = {
         "AWS::Region": "ap-southeast-2", "AWS::StackName": "s" * 64,
         "CustomOpenWebuiConfigParameterArn": arn, "CustomVllmConfigParameterArn": arn,
-        "HfTokenParameterArn": arn, "Hostname": "h" * 80, "HostedZoneName": "z" * 60,
+        "HfTokenParameterArn": arn, "VllmApiKeyParameterArn": arn, "Hostname": "h" * 80, "HostedZoneName": "z" * 60,
         "ModelName": "m" * 80, "SecretArn": "arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:" + "x" * 90,
-        "InstanceSecretName": "s" * 64 + "/instance/credentials",
         "AsgAppLogGroup": "g" * 100, "AsgSystemLogGroup": "g" * 100,
     }
     rendered = re.sub(r"\$\{([^}!]+)\}", lambda m: long_values.get(m.group(1), "v" * 64), body)
     size = len(rendered.encode())
     assert size <= 16384 - 1024, f"rendered user data is {size} bytes"
+
+
+# --- 1.4.0: VllmApiKeyParameterArn ---
+
+def test_vllm_api_key_parameter_and_condition():
+    t = synth()
+    t.has_parameter("VllmApiKeyParameterArn", {
+        "Default": "",
+        "AllowedPattern": r"^(arn:aws[a-z0-9-]*:ssm:[a-z0-9-]+:\d{12}:parameter/[A-Za-z0-9_.\-/]+)?$",
+    })
+    t.has_condition("VllmApiKeyParameterArnCondition", {
+        "Fn::Not": [{"Fn::Equals": [{"Ref": "VllmApiKeyParameterArn"}, ""]}]
+    })
+
+
+def test_instance_role_has_conditional_vllm_api_key_policy():
+    role = synth().to_json()["Resources"]["AsgInstanceRole"]["Properties"]["Policies"]
+    policy = next(p for p in role if "Fn::If" in p and p["Fn::If"][0] == "VllmApiKeyParameterArnCondition")
+    assert policy["Fn::If"][2] == {"Ref": "AWS::NoValue"}
+    doc = policy["Fn::If"][1]
+    assert doc["PolicyName"] == "AllowReadVllmApiKeyParameter"
+    assert doc["PolicyDocument"]["Statement"] == [{
+        "Action": "ssm:GetParameter", "Effect": "Allow", "Resource": {"Ref": "VllmApiKeyParameterArn"}
+    }]
+
+
+def test_vllm_api_key_arn_reaches_user_data():
+    lt = synth().find_resources("AWS::EC2::LaunchTemplate")
+    user_data = next(iter(lt.values()))["Properties"]["LaunchTemplateData"]["UserData"]
+    assert user_data["Fn::Base64"]["Fn::Sub"][1]["VllmApiKeyParameterArn"] == {"Ref": "VllmApiKeyParameterArn"}
+
+
+def test_vllm_api_key_parameter_in_advanced_config_group_and_label():
+    meta = synth().to_json()["Metadata"]["AWS::CloudFormation::Interface"]
+    advanced = next(g for g in meta["ParameterGroups"] if g["Label"]["default"] == "Advanced Config")
+    assert advanced["Parameters"][-1] == "VllmApiKeyParameterArn"
+    assert meta["ParameterLabels"]["VllmApiKeyParameterArn"]["default"] == "vLLM API Key SSM Parameter ARN"

@@ -16,7 +16,8 @@ SECRET_NAME=$(aws secretsmanager describe-secret --secret-id ${SecretArn} --regi
 )
 chmod 600 /opt/oe/patterns/secrets.json
 
-WEBUI_SECRET_KEY=$(cat /opt/oe/patterns/secrets.json | jq -r .WEBUI_SECRET_KEY)
+# vLLM API key: the units' ExecStartPre reads this SSM parameter at each start (oe-vllm-api-key)
+echo "${VllmApiKeyParameterArn}" > /etc/oe/vllm-api-key-parameter-arn
 
 # nginx
 openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
@@ -38,20 +39,17 @@ NVME_DEVICE="/dev/nvme1n1"
 if [ -b "$NVME_DEVICE" ]; then
     echo "Found NVMe instance store: $NVME_DEVICE"
 
-    # Format the device (this is ephemeral storage, safe to format on each boot)
+    # ephemeral storage: safe to format on each boot
     mkfs.ext4 -F "$NVME_DEVICE"
 
-    # Create mount point and mount
     mkdir -p /mnt/instance-store
     mount "$NVME_DEVICE" /mnt/instance-store
     chmod 777 /mnt/instance-store
 
-    # Create Hugging Face cache directory on instance store
     mkdir -p /mnt/instance-store/huggingface
     chmod 777 /mnt/instance-store/huggingface
 
-    # Create symlink from default cache location to instance store
-    # This ensures all Hugging Face downloads go directly to NVMe
+    # Hugging Face downloads go straight to NVMe
     mkdir -p /root/.cache
     ln -s /mnt/instance-store/huggingface /root/.cache/huggingface
 
@@ -78,9 +76,8 @@ if [[ "${CustomVllmConfigParameterArn}" != "" ]]; then
     fi
 fi
 
-# Hugging Face token (private or gated models). Fetched from SSM at boot and written to a
-# root-only env file that only the vllm systemd unit reads. Never echoed to logs.
-# Do not enable `set -x` anywhere in this script: it would trace the token into cloud-init-output.log.
+# Hugging Face token (gated models) -> root-only env file read only by vllm.service.
+# Never echo it, and no `set -x` in this script: it would trace secrets into cloud-init-output.log.
 rm -f /root/vllm.env
 if [[ "${HfTokenParameterArn}" != "" ]]; then
     echo "Fetching Hugging Face token from ${HfTokenParameterArn}..."
@@ -92,6 +89,10 @@ if [[ "${HfTokenParameterArn}" != "" ]]; then
         echo "ERROR: could not read a Hugging Face token from ${HfTokenParameterArn} (the parameter must exist in ${AWS::Region}; a SecureString encrypted with a customer-managed KMS key needs kms:Decrypt on the instance role)"
     fi
     unset HF_TOKEN_VALUE
+fi
+# move a custom --api-key to /root/vllm.env, out of ps and start-vllm.sh
+if [[ -n "$CUSTOM_VLLM_ARGS" ]] && A=$(/usr/local/sbin/oe-vllm-api-key split-args <<< "$CUSTOM_VLLM_ARGS"); then
+    CUSTOM_VLLM_ARGS=$A
 fi
 
 # Default tool-call parser per model family (README: Built-in vLLM defaults). No parser for
@@ -127,10 +128,8 @@ install -m 700 /dev/null /root/start-vllm.sh
 cat <<EOF > /root/start-vllm.sh
 #!/bin/bash
 
-# Activate the Python virtual environment
 source /opt/open-webui-venv/bin/activate || { echo "Failed to activate venv '/opt/open-webui-venv'"; exit 1; }
 
-# Ensure vllm is installed
 if ! command -v vllm &> /dev/null; then
     echo "vllm not found. Make sure it is installed in the venv."
     exit 1
@@ -149,28 +148,26 @@ install -m 700 /dev/null /root/start-open-webui.sh
 cat <<EOF > /root/start-open-webui.sh
 #!/bin/bash
 
-# Activate the Python virtual environment
 source /opt/open-webui-venv/bin/activate || { echo "Failed to activate venv '/opt/open-webui-venv'"; exit 1; }
 
-# Ensure open-webui is installed
 if ! command -v open-webui &> /dev/null; then
     echo "open-webui not found. Make sure it is installed in the venv."
     exit 1
 fi
 
-# Set up environment variables
 export DATA_DIR=/data
-export WEBUI_SECRET_KEY=$WEBUI_SECRET_KEY
+export WEBUI_SECRET_KEY=\$(jq -r .WEBUI_SECRET_KEY /opt/oe/patterns/secrets.json)
 export OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1
 export ENABLE_SIGNUP=true
 
 # CORS security configuration - restrict to our domain only
 export CORS_ALLOW_ORIGIN=https://${Hostname}
 export WEBUI_URL=https://${Hostname}
+# only nginx, on this host, may set X-Forwarded-*
+export FORWARDED_ALLOW_IPS=127.0.0.1
 
 # Fetch and apply custom environment variables from SSM Parameter Store
-# Note: --region is required because systemd context does not auto-detect region from IMDS reliably.
-# Wrapping in `timeout 30` so a slow IMDS or transient SSM error cannot hang service startup indefinitely.
+# --region: IMDS region detection is unreliable under systemd; timeout: SSM can't hang startup
 if [[ "${CustomOpenWebuiConfigParameterArn}" != "" ]]; then
   echo "Fetching custom Open WebUI config from ${CustomOpenWebuiConfigParameterArn}..."
   CUSTOM_OPENWEBUI_ENV=\$(timeout 30 aws ssm get-parameter --region ${AWS::Region} --name "${CustomOpenWebuiConfigParameterArn}" --with-decryption --output text --query Parameter.Value)
@@ -178,9 +175,8 @@ if [[ "${CustomOpenWebuiConfigParameterArn}" != "" ]]; then
   if [[ \$rc -eq 0 && -n "\$CUSTOM_OPENWEBUI_ENV" ]]; then
     echo "Applying custom Open WebUI configuration..."
     while IFS= read -r line; do
-      # Skip empty lines and comments
       if [[ -n "\$line" && ! "\$line" =~ ^[[:space:]]*# ]]; then
-        # Extract variable name for logging (before = sign)
+        # log the name only
         var_name=\$(echo "\$line" | cut -d'=' -f1)
         echo "  Setting environment variable: \$var_name"
         export "\$line"
@@ -194,8 +190,7 @@ else
   echo "No custom Open WebUI config parameter ARN provided"
 fi
 
-# Start Open WebUI
-open-webui serve
+open-webui serve --host 127.0.0.1
 EOF
 
 systemctl enable open-webui.service

@@ -2,6 +2,10 @@
 
 Deploy Open WebUI on AWS with vLLM backend for GPU-accelerated LLM inference.
 
+## Deploy with an AI agent
+
+AI coding agents (Claude Code, Codex, Kiro, Cursor and others) can deploy this stack for you. Point your agent at the [deploy guide](https://fossoncloud.com/deploy/open-webui/) ([Markdown](https://fossoncloud.com/deploy/open-webui/index.md)), or install the [FOSSonCloud agent skill](https://github.com/ordinaryexperts/fossoncloud-agent-skills) and ask: "Install Open WebUI on AWS". The only step you do yourself is subscribing on AWS Marketplace.
+
 ## Overview
 
 This pattern deploys Open WebUI with vLLM on AWS infrastructure, providing:
@@ -210,7 +214,7 @@ The deployment supports both G6 (NVIDIA L4) and G6e (NVIDIA L40S) instance famil
 
 You can customize both vLLM and Open WebUI settings by providing configuration via AWS Systems Manager Parameter Store. The CFN parameters `CustomVllmConfigParameterArn` and `CustomOpenWebuiConfigParameterArn` accept SSM Parameter ARNs whose values are appended to the vLLM command line / exported as Open WebUI env vars at boot.
 
-> **Note:** This applies to all three SSM-ARN parameters (`CustomVllmConfigParameterArn`, `CustomOpenWebuiConfigParameterArn`, and `HfTokenParameterArn`): the parameter must live in the same AWS account and region as the stack, and a SecureString encrypted with a customer-managed KMS key requires a `kms:Decrypt` grant for the instance role (the default `aws/ssm` key works out of the box) — that role is the one shown in the `InstanceRoleArn` stack output.
+> **Note:** This applies to all four SSM-ARN parameters (`CustomVllmConfigParameterArn`, `CustomOpenWebuiConfigParameterArn`, `HfTokenParameterArn`, and `VllmApiKeyParameterArn`): the parameter must live in the same AWS account and region as the stack, and a SecureString encrypted with a customer-managed KMS key requires a `kms:Decrypt` grant for the instance role (the default `aws/ssm` key works out of the box) — that role is the one shown in the `InstanceRoleArn` stack output.
 
 ### Built-in vLLM defaults
 
@@ -231,6 +235,15 @@ If you set `CustomVllmConfigParameterArn`, your value is **appended** to the com
 ### Hugging Face Token (Private / Gated Models)
 
 - **Hugging Face Token SSM Parameter ARN** (`HfTokenParameterArn`, optional): ARN of an SSM SecureString containing a Hugging Face access token. Needed for private or gated models such as `meta-llama/*` or `google/gemma-*`. Create it with `aws ssm put-parameter --name /my/hf-token --type SecureString --value hf_xxx --region <stack region>`. The token is exposed only to the vLLM process and never logged. To rotate the token, update the SSM value and then change `AsgReprovisionString` (or otherwise replace the instance): user data reads the token only at instance launch.
+
+### vLLM API Key
+
+- **vLLM API Key SSM Parameter ARN** (`VllmApiKeyParameterArn`, optional): ARN of an SSM SecureString containing an API key for vLLM. When set, vLLM answers `/v1/*` requests only with that key (`Authorization: Bearer <key>`; `/health` stays open), and Open WebUI is set up to send it. vLLM listens only inside the instance (the ALB forwards to Open WebUI, not to vLLM), so the key guards vLLM against other local processes, for example something that can make Open WebUI or a tool fetch `http://127.0.0.1:8000`.
+- Create it with `aws ssm put-parameter --name /my/vllm-api-key --type SecureString --value "$(openssl rand -hex 32)" --region <stack region>`.
+- How the key reaches the services: `vllm.service` and `open-webui.service` run `/usr/local/sbin/oe-vllm-api-key` as `ExecStartPre` at every start. It reads the parameter with the instance role and writes `VLLM_API_KEY` (for vLLM) or `OPENAI_API_KEY` (for Open WebUI) to a root-only env file in `/run/oe-patterns` (tmpfs, mode 600 in a mode 700 directory), which the unit loads with `EnvironmentFile=`. The key is never on a command line (`ps`), in a start script, unit file or user data, or in a log.
+- If the parameter can't be read, vLLM does not start (an error naming the ARN goes to `/var/log/vllm.log`), rather than start without the key. Open WebUI starts anyway.
+- **Open WebUI keeps the connection key it saw at first start.** Open WebUI stores its connection settings, including the key for `http://127.0.0.1:8000/v1`, in its database on the data volume the first time it starts, and later ignores `OPENAI_API_KEY`. A stack created with `VllmApiKeyParameterArn` set needs no extra step. If you add the parameter to an existing stack, or change the key, also enter the key in Open WebUI under **Admin Panel > Settings > Connections**, on the OpenAI API connection to `http://127.0.0.1:8000/v1`. Until then Open WebUI shows no models.
+- **To rotate the key:** update the SSM value, run `systemctl restart vllm` on the instance (for example with SSM Run Command), then update the key under Admin Panel > Settings > Connections. No instance replacement is needed.
 
 ### Creating Configuration Parameters
 
@@ -293,9 +306,10 @@ See the [vLLM documentation](https://docs.vllm.ai/en/latest/serving/openai_compa
 
 **Secrets in custom vLLM args:**
 - For a Hugging Face token, use the `HfTokenParameterArn` parameter rather than `--hf-token`. The token then reaches vLLM through a root-only env file and never appears on the command line.
-- `--api-key` works in the custom args. Since 1.3.1 the pattern does not log custom arg values: user data logs only how many words there are, and vLLM's startup dump of non-default args is turned off (`/etc/vllm/logging.json` in the AMI, set through `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`). The CloudWatch agent also drops that line from `vllm.log`. If you set your own `VLLM_LOGGING_CONFIG_PATH`, keep the `vllm.entrypoints.utils` logger at `WARNING` or higher.
-- With `--api-key` set, vLLM requires the key on every `/v1` path, including the one Open WebUI uses. Add `OPENAI_API_KEY=<same key>` to the Open WebUI config parameter so Open WebUI can still reach vLLM.
-- Custom args are still on the vLLM command line, so local users on the instance can see them in the process list (`ps`), and they're in the root-only `/root/start-vllm.sh`.
+- For a vLLM API key, use the `VllmApiKeyParameterArn` parameter rather than `--api-key` (see [vLLM API Key](#vllm-api-key)).
+- `--api-key` in the custom args still works, for stacks set up before 1.4.0. At boot, the pattern moves a single `--api-key <key>` (or `--api-key=<key>`) out of the custom args into `VLLM_API_KEY` in the root-only `/root/vllm.env`, so the key is not on the vLLM command line or in `/root/start-vllm.sh`. The other custom args are then re-quoted for the start script, so shell syntax such as `$VAR` in them is no longer expanded. Several keys after one `--api-key`, or more than one `--api-key`, can't be moved to the environment variable: they stay on the command line, visible in `ps`, and user data logs a warning. If `VllmApiKeyParameterArn` is also set, its key wins.
+- The pattern does not log custom arg values: user data logs only how many words there are, and vLLM's startup dump of non-default args is turned off (`/etc/vllm/logging.json` in the AMI, set through `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`). The CloudWatch agent also drops that line from `vllm.log`. If you set your own `VLLM_LOGGING_CONFIG_PATH`, keep the `vllm.entrypoints.utils` logger at `WARNING` or higher.
+- Other custom args are on the vLLM command line, so local users on the instance can see them in the process list (`ps`), and they're in the root-only `/root/start-vllm.sh`. Don't put other secrets in them.
 - Releases before 1.3.1 logged custom arg values to CloudWatch Logs. See the 1.3.1 entry in `CHANGELOG.md` for remediation.
 
 ### Open WebUI Configuration Options
@@ -362,7 +376,7 @@ aws ssm send-command \
   --parameters 'commands=["systemctl restart open-webui"]'
 ```
 
-**vLLM:** Configuration is embedded in the startup script at instance boot. To update vLLM configuration, you must redeploy the stack with a new `AsgReprovisionString` value to force instance replacement.
+**vLLM:** The vLLM API key (`VllmApiKeyParameterArn`) is read at every service start; see [vLLM API Key](#vllm-api-key) for rotation. Other custom vLLM configuration is embedded in the startup script at instance boot. To update vLLM configuration, you must redeploy the stack with a new `AsgReprovisionString` value to force instance replacement.
 
 ### Verification
 
@@ -392,6 +406,7 @@ This pattern uses AWS Secrets Manager to securely manage system-generated secret
   - Required for maintaining user sessions across Open WebUI updates
 
 **User-Provided Secrets (SSM Parameter Store):**
+- The vLLM API key, in the SSM SecureString named by `VllmApiKeyParameterArn` (see [vLLM API Key](#vllm-api-key)), and the Hugging Face token, in the one named by `HfTokenParameterArn`
 - API keys like `OPENAI_API_KEY`, `GOOGLE_API_KEY`, etc. should be added to the `CustomOpenWebuiConfigParameterArn` SSM Parameter (see [Custom Configuration](#custom-configuration) section)
 - SSM SecureString provides encryption at rest for these values
 

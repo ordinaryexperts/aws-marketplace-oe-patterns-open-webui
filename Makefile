@@ -30,7 +30,7 @@ deploy: build clean-cdk
 	--require-approval never \
 	--parameters AlbCertificateArn=arn:aws:acm:us-east-1:992593896645:certificate/943928d7-bfce-469c-b1bf-11561024580e \
 	--parameters AlbIngressCidr=0.0.0.0/0 \
-	--parameters AsgAmiIdv131=ami-0e10293cbb7afc0b0 \
+	--parameters AsgAmiIdv140=ami-04b253a5f8501bfd3 \
 	--parameters AsgReprovisionString=20260709.1 \
 	--parameters AsgInstanceType=g6.xlarge \
 	--parameters Model=Qwen/Qwen3-8B \

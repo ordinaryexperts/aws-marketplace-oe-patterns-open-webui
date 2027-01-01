@@ -4,8 +4,11 @@
 # Application-specific configuration
 application:
   name: "Open WebUI"
-  health_endpoint: "/elb-check"
-  health_expected_response: "ok"  # Open WebUI health check returns JSON
+  health_endpoint: "/elb-check"  # answered by nginx for the ALB
+  health_expected_response: "ok"  # plain text
+  open_webui_health_endpoint: "/health"  # Open WebUI, returns {"status": true}
+  # vLLM is reachable only on the instance (the ALB forwards to nginx); tests use SSM
+  vllm_port: 8000
   vllm_health_endpoint: "/health"
   vllm_models_endpoint: "/v1/models"
 
@@ -55,5 +58,5 @@ aider:
 # Open WebUI API Configuration
 # These can be overridden via environment variables: OPENWEBUI_API_KEY
 api:
-  key: "sk-66f291579f314a3489f94a4d4c743999"  # Replace with your Open WebUI API key
+  key: ""  # set OPENWEBUI_API_KEY (Settings > Account > API Keys)
   base_path: "/api"  # Open WebUI API base path
