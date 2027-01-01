@@ -173,8 +173,12 @@ The AMI installs the NVIDIA driver from Ubuntu's archive (`linux-modules-nvidia-
 ### vLLM API Key Path
 No secret value goes on a command line, into a start script or unit file, or into user data. The vLLM API key (`VllmApiKeyParameterArn`) is fetched by `/usr/local/sbin/oe-vllm-api-key write VAR FILE`, the `ExecStartPre` of `vllm.service` (fails closed) and `open-webui.service` (`-` prefix, non-fatal); user data only writes the ARN to `/etc/oe/vllm-api-key-parameter-arn`. A legacy `--api-key` in custom vLLM args is moved at boot by `oe-vllm-api-key split-args` into `/root/vllm.env`. `vllm.service` loads `/root/vllm.env` then `/run/oe-patterns/vllm-api-key.env`, so the parameter wins. `start-open-webui.sh` reads `WEBUI_SECRET_KEY` from `secrets.json` at start. Open WebUI persists its connection key in its DB at first start (`Config.seed_defaults`), so `OPENAI_API_KEY` only matters on a fresh data volume. For the leak check, pass `--extra-env '/root/vllm.env' --extra-env '/run/oe-patterns/*.env'`.
 
+### nginx and Open WebUI
+nginx (AMI, `/etc/nginx/sites-available/openwebui`) terminates the ALB's HTTPS and proxies everything to Open WebUI on `127.0.0.1:8080` (`open-webui serve --host 127.0.0.1`, `FORWARDED_ALLOW_IPS=127.0.0.1`). It must send `X-Forwarded-Proto`: from 0.14.2 Open WebUI marks auth cookies Secure and binds browser sessions only when the request scheme is https. It also adds `X-Content-Type-Options: nosniff`. vLLM (port 8000) is not behind the ALB: `/v1/*` and `/health` through the site are answered by Open WebUI.
+
 ### Health Checks
-- ALB health check: `/elb-check` endpoint (returns 200 OK)
+- ALB health check: `/elb-check` endpoint (nginx returns plain-text `ok`)
+- Integration tests (`test/integration`): the vLLM checks run on the instance over SSM Run Command; `test_vllm_not_exposed_publicly` asserts vLLM's API is not reachable through the ALB. Authenticated tests need `OPENWEBUI_API_KEY`; API keys are off by default (Admin Settings > General > Enable API Keys), and from 0.14.2 creating one needs a sign-in within the last five minutes.
 - Instance readiness: User data script waits for both Open WebUI and vLLM (`/health`, which needs no API key) to respond before signaling success
 
 ## Git Workflow
@@ -188,7 +192,7 @@ No secret value goes on a command line, into a start script or unit file, or int
 Defined in `cdk/requirements.txt`:
 - `aws-cdk-lib==2.225.0`
 - `constructs>=10.0.0,<11.0.0`
-- `oe-patterns-cdk-common@4.5.2` (from GitHub, contains reusable constructs)
+- `oe-patterns-cdk-common@4.12.0` (from GitHub, contains reusable constructs)
 
 ### Docker Base Image
 The devenv service builds from `ordinaryexperts/aws-marketplace-patterns-devenv` (version specified in Dockerfile), which contains CDK, Python, AWS CLI, and other tools.
