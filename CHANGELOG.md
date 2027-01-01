@@ -1,11 +1,31 @@
 # Unreleased
 
-Planned as 1.4.0: a new parameter and a new AMI.
+# 1.4.0
 
+Security update: Open WebUI 0.14.3, and a new optional vLLM API key parameter.
+
+* Upgrading to Open WebUI 0.14.3 (from 0.14.0)
+  * 0.14.1, 0.14.2 and 0.14.3 each include security fixes that upstream strongly recommends applying as soon as possible. Upstream will publish the advisories after CVE assignment.
+  * 0.14.1 and 0.14.2 include database schema changes, applied automatically when Open WebUI first starts. Back up the data volume before updating the stack.
+  * Browser users must sign in again after the update. Open WebUI now keeps browser tokens in HTTP-only cookies, and admins can no longer copy a JWT from Settings > Profile. Scripts should use an API key.
+  * Creating or replacing an API key now requires a sign-in or identity check within the last five minutes (Admin Settings > Authentication > Require reauthentication). Existing API keys keep working.
+  * "JWT Expiration" is now "Browser Session Max Age" (default four weeks). `BROWSER_SESSION_MAX_AGE` falls back to `JWT_EXPIRES_IN`, so a `JWT_EXPIRES_IN` in your custom Open WebUI config still applies, and a value saved in Admin Settings takes precedence. A value of 0 or -1 now means `SESSION_MAX_AGE` instead of never expiring.
+  * New settings you can put in the custom Open WebUI config: `BROWSER_SESSION_IDLE_TIMEOUT` (sign out after inactivity; off by default), `ACCESS_TOKEN_MAX_AGE` (default 15 minutes) and `ENABLE_BEARER_SESSIONS`.
+  * Memories saved in a shared folder now belong to the folder, and everyone who can open the folder sees them. Before updating, delete any folder memories you don't want shared.
+  * `ENABLE_ORJSON` is ignored. To use Python's standard JSON parser, set `ENABLE_JITER=false`.
+* nginx now tells Open WebUI that requests arrived over HTTPS (`X-Forwarded-Proto`). From 0.14.2 Open WebUI marks its auth cookies Secure and binds browser sessions to a key in the browser only for HTTPS requests. Without this header it saw plain HTTP behind nginx.
+* Open WebUI now listens on 127.0.0.1:8080 only, and trusts `X-Forwarded-*` headers only from nginx on the same host. Before, it listened on all interfaces and trusted those headers from any address. The ALB still reaches it through nginx on port 443.
+* nginx now adds `X-Content-Type-Options: nosniff` to every response.
 * New optional `VllmApiKeyParameterArn` parameter: the ARN of an SSM SecureString holding an API key for vLLM. vLLM then requires the key on `/v1/*`, and Open WebUI is set up to send it. The key is read with the instance role every time `vllm.service` or `open-webui.service` starts, and reaches them only through root-only env files on tmpfs (`/run/oe-patterns`, mode 600). It is never on a command line, in a start script, unit file or user data, or in a log. If the key can't be read, vLLM does not start rather than start without it. See "vLLM API Key" in the README.
 * Fix: an `--api-key` in the custom vLLM args (`CustomVllmConfigParameterArn`), the only way to set a vLLM key before this release, was on the vLLM command line, where any local user on the instance could read it with `ps`, and in `/root/start-vllm.sh`. It was not logged (1.3.1 fixed that). Now, at boot, a single `--api-key <key>` is moved out of the custom args into `VLLM_API_KEY` in the root-only `/root/vllm.env`, so the same key keeps working with no change on your side. Several keys after one `--api-key`, or more than one `--api-key`, can't be moved: they stay on the command line, as before, and user data logs a warning. When the key is moved, the remaining custom args are re-quoted, so shell syntax such as `$VAR` in them is no longer expanded.
 * `/root/start-open-webui.sh` no longer has the Open WebUI secret key written into it. It reads `WEBUI_SECRET_KEY` from the root-only `/opt/oe/patterns/secrets.json` when the service starts.
-* AMI: adds `/usr/local/sbin/oe-vllm-api-key`, and `ExecStartPre=` plus `EnvironmentFile=` lines in `vllm.service` and `open-webui.service`. Ubuntu 24.04, NVIDIA driver, CUDA, vLLM 0.20.0 and Open WebUI 0.14.0 are unchanged.
+* AMI: adds `/usr/local/sbin/oe-vllm-api-key`, and `ExecStartPre=` plus `EnvironmentFile=` lines in `vllm.service` and `open-webui.service`. Ubuntu 24.04 (with current updates), the NVIDIA 580 driver, CUDA 13.0.2 and vLLM 0.20.0 are unchanged.
+* AMI: ffmpeg now comes from a static FFmpeg 9.1 release build (LGPL, from BtbN/FFmpeg-Builds, pinned by checksum) in `/usr/local/bin`, instead of Ubuntu's ffmpeg 6.1. Open WebUI uses `ffmpeg` and `ffprobe` to convert audio for speech to text. Ubuntu's ffmpeg and its codec libraries are in the universe archive, where security fixes are published only for Ubuntu Pro, so the 1.3.x AMIs carried unfixed HIGH and CRITICAL CVEs in them.
+* AMI: for the same reason the AMI no longer includes the system `pip` and `wheel` packages, the bundled wheels of Python's `venv` module, or collectd's optional MQTT, MongoDB and gRPC libraries. Nothing in the pattern uses them after the AMI is built. If you run `pip` or `python3 -m venv` on the instance yourself, install `python3-pip` or `python3-venv` with apt first.
+* aws-marketplace-utilities provisioning scripts 1.12.0 -> 1.16.1 (no change to the Ubuntu scripts).
+* oe-patterns-cdk-common 4.9.0 -> 4.12.0. No change to this stack's resources: the 4.10.0 to 4.12.0 changes are in the ElastiCache and SES constructs, which this pattern doesn't use.
+* devenv 2.8.7 -> 2.8.9.
+* Internal: removed the unused `InstanceSecretName` user data variable. Fixed the integration tests: the health check expected JSON from `/elb-check`, which returns plain text, and the vLLM checks went through the load balancer, where vLLM is not exposed. They now run on the instance, and a new test checks that vLLM is not reachable through the load balancer.
 * Bump versioned AMI parameter to `AsgAmiIdv140`. Updating the stack replaces the instance.
 
 Upgrading:
