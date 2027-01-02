@@ -283,7 +283,6 @@ aws ssm put-parameter \
   --name "/oe-patterns/open-webui/${USER}/openwebui-config" \
   --type "SecureString" \
   --value "WEBUI_NAME='My Custom Instance'
-ENABLE_SIGNUP=false
 DEFAULT_USER_ROLE=pending"
 ```
 

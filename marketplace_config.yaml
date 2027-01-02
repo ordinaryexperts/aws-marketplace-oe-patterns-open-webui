@@ -97,7 +97,7 @@ long_description: |
   - AmazonSSMManagedInstanceCore - Systems Manager Session Manager access
   - CloudWatch Logs/Metrics - Stream logs and publish custom metrics
   - EC2 Volume Operations - Attach persistent EBS data volume
-  - Secrets Manager - Manage application secrets (WEBUI_SECRET_KEY)
+  - Secrets Manager - Read application secrets (WEBUI_SECRET_KEY and the initial admin password)
   - SSM Parameter Store - Read optional custom configuration
 
   Lambda Role (subnet-to-AZ mapping):
@@ -118,8 +118,8 @@ long_description: |
   1. Launch the CloudFormation stack with your DNS and certificate details
   2. Wait for deployment (model download takes 10-60 minutes depending on size)
   3. Access Open WebUI at your configured hostname
-  4. Create your admin account on first login
-  5. Generate API keys in Settings > Account for external tool integration
+  4. Sign in as admin@<your hosted zone> with the password in the Secrets Manager secret <stack name>/admin/secret. The stack creates this admin account at first boot; public sign-up is off.
+  5. For external tools, turn on Enable API Keys in Admin Panel > Settings > General, sign in again, then create a key in Settings > Account
 
 highlights:
   - "GPU-Accelerated Inference - Run LLMs on NVIDIA L4/L40S GPUs with vLLM for production-grade throughput and low latency"
