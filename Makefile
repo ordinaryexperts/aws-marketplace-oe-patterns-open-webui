@@ -5,6 +5,7 @@ help:
 	@echo "Available targets:"
 	@echo "  update-common           - Download common.mk from utilities repository"
 	@echo "  clean-cdk               - Clean CDK output directory (fixes permission issues)"
+	@echo "  test-unit               - Run the CDK and packer script unit tests"
 	@echo "  test-integration-models - Run integration tests for model compatibility"
 	@echo "  deploy                  - Deploy the CDK stack to AWS"
 	@echo ""
@@ -20,6 +21,9 @@ help:
 
 update-common:
 	wget -O common.mk https://raw.githubusercontent.com/ordinaryexperts/aws-marketplace-utilities/main/common.mk
+
+test-unit: build
+	docker compose run -w /code/cdk --rm devenv pytest tests/unit -v
 
 # Open WebUI specific integration test target for model testing
 test-integration-models: build

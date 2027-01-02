@@ -4,17 +4,23 @@
 mkdir -p /opt/oe/patterns
 chmod 700 /opt/oe/patterns
 
-SECRET_NAME=$(aws secretsmanager describe-secret --secret-id ${SecretArn} --region ${AWS::Region} | jq -r .Name)
-(
-    umask 077
+# read_secret ARN: print the secret's JSON (never log it)
+read_secret() {
     aws ssm get-parameter \
-        --name "/aws/reference/secretsmanager/$SECRET_NAME" \
+        --name "/aws/reference/secretsmanager/$(aws secretsmanager describe-secret --secret-id "$1" --region ${AWS::Region} | jq -r .Name)" \
         --with-decryption \
         --query Parameter.Value \
         --region ${AWS::Region} \
-    | jq -r . > /opt/oe/patterns/secrets.json
-)
+    | jq -r .
+}
+( umask 077; read_secret "${SecretArn}" > /opt/oe/patterns/secrets.json )
 chmod 600 /opt/oe/patterns/secrets.json
+
+# Admin account: Open WebUI creates it from this at start, only while it has no users.
+# No password -> start-open-webui.sh refuses to start, so no visitor can claim the first account.
+( umask 077; read_secret "${AdminSecretArn}" \
+    | jq --arg e "admin@${HostedZoneName}" '{email: (.email // $e), password: (.password // "")}' > /opt/oe/patterns/admin.json )
+chmod 600 /opt/oe/patterns/admin.json
 
 # vLLM API key: the units' ExecStartPre reads this SSM parameter at each start (oe-vllm-api-key)
 echo "${VllmApiKeyParameterArn}" > /etc/oe/vllm-api-key-parameter-arn
@@ -32,32 +38,18 @@ ln -s /etc/nginx/sites-available/openwebui /etc/nginx/sites-enabled/openwebui
 service nginx stop
 service nginx start
 
-# NVMe instance store (nvme1n1; nvme0n1 is root) for the Hugging Face model cache
-echo "Setting up NVMe instance store for model caching..."
-NVME_DEVICE="/dev/nvme1n1"
-
-if [ -b "$NVME_DEVICE" ]; then
-    echo "Found NVMe instance store: $NVME_DEVICE"
-
-    # ephemeral storage: safe to format on each boot
-    mkfs.ext4 -F "$NVME_DEVICE"
-
+# NVMe instance store (nvme1n1; nvme0n1 is root, ephemeral: formatted each boot) for the Hugging Face model cache
+mkdir -p /root/.cache
+if [ -b /dev/nvme1n1 ]; then
+    mkfs.ext4 -F /dev/nvme1n1
     mkdir -p /mnt/instance-store
-    mount "$NVME_DEVICE" /mnt/instance-store
-    chmod 777 /mnt/instance-store
-
+    mount /dev/nvme1n1 /mnt/instance-store
     mkdir -p /mnt/instance-store/huggingface
-    chmod 777 /mnt/instance-store/huggingface
-
-    # Hugging Face downloads go straight to NVMe
-    mkdir -p /root/.cache
+    chmod 777 /mnt/instance-store /mnt/instance-store/huggingface
     ln -s /mnt/instance-store/huggingface /root/.cache/huggingface
-
-    echo "NVMe instance store configured at /mnt/instance-store"
-    echo "Hugging Face cache will use: /root/.cache/huggingface -> /mnt/instance-store/huggingface"
+    echo "Hugging Face cache: /root/.cache/huggingface -> NVMe instance store"
 else
-    echo "WARNING: No NVMe instance store found at $NVME_DEVICE"
-    echo "Model will be downloaded to EBS (slower performance)"
+    echo "WARNING: no NVMe instance store at /dev/nvme1n1; the model is downloaded to EBS (slower)"
     mkdir -p /root/.cache/huggingface
 fi
 
@@ -158,7 +150,15 @@ fi
 export DATA_DIR=/data
 export WEBUI_SECRET_KEY=\$(jq -r .WEBUI_SECRET_KEY /opt/oe/patterns/secrets.json)
 export OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1
-export ENABLE_SIGNUP=true
+# Only while the database has no users (Open WebUI checks), Open WebUI creates this admin
+# and turns sign-up off. Without a password, don't start: the first visitor would become admin.
+export WEBUI_ADMIN_EMAIL=\$(jq -r .email /opt/oe/patterns/admin.json)
+export WEBUI_ADMIN_PASSWORD=\$(jq -r .password /opt/oe/patterns/admin.json)
+if [[ -z "\$WEBUI_ADMIN_PASSWORD" ]]; then
+  echo "ERROR: no admin password in /opt/oe/patterns/admin.json (AdminSecretArn); not starting Open WebUI"
+  exit 1
+fi
+export ENABLE_SIGNUP=false
 
 # CORS security configuration - restrict to our domain only
 export CORS_ALLOW_ORIGIN=https://${Hostname}
@@ -197,66 +197,38 @@ systemctl enable open-webui.service
 systemctl start open-webui.service
 success=$?
 
-HOST_ENTRY="${Hostname}"
 # this is needed if service isn't publicly available
-if ! grep -q "127.0.0.1.*$HOST_ENTRY" /etc/hosts; then
-    sed -i "/127.0.0.1/s/$/ $HOST_ENTRY/" /etc/hosts
-fi
+grep -q "127.0.0.1.*${Hostname}" /etc/hosts || sed -i "/127.0.0.1/s/$/ ${Hostname}/" /etc/hosts
 
-URL="https://${Hostname}"
-TIMEOUT=10
-MAX_RETRIES=60
-
-# Only attempt wget if the service start was successful
-if [ $success -eq 0 ]; then
-    for ((i=1; i<=MAX_RETRIES; i++)); do
-        wget --no-check-certificate --timeout=$TIMEOUT --tries=1 --spider "$URL" >/dev/null 2>&1
-        if [ $? -eq 0 ]; then
-            echo "Successfully reached $URL"
-            success=0  # Indicate success
-            break
+# wait_for URL TRIES: poll every 10 seconds
+wait_for() {
+    for ((i=1; i<=$2; i++)); do
+        if wget --no-check-certificate --timeout=10 --tries=1 -q -O /dev/null "$1"; then
+            echo "Reached $1"
+            return 0
         fi
-        echo "Attempt $i/$MAX_RETRIES to reach $URL failed...retrying in $TIMEOUT seconds..."
-        sleep $TIMEOUT
+        echo "Attempt $i/$2 to reach $1 failed; retrying in 10 seconds"
+        sleep 10
     done
+    echo "Failed to reach $1 after $2 attempts"
+    return 1
+}
 
-    if [ $i -gt $MAX_RETRIES ]; then
-        echo "Failed to reach $URL after $MAX_RETRIES attempts."
-        success=1  # Indicate failure
+# Open WebUI up, with an admin (/api/config shows onboarding until a user exists), then vLLM
+# (/health needs no API key; model download and load can take 60+ minutes)
+if [ $success -eq 0 ] && wait_for "https://${Hostname}" 60; then
+    if curl -s --max-time 10 http://127.0.0.1:8080/api/config | jq -e '.onboarding != true' >/dev/null; then
+        echo "Open WebUI has an admin account"
+        wait_for http://127.0.0.1:8000/health 360 || success=1
+    else
+        echo "ERROR: Open WebUI has no users (the admin account was not created); stopping it"
+        systemctl stop open-webui.service
+        success=1
     fi
 else
-    echo "Service failed to start. Skipping URL checks."
-    success=1  # Indicate failure
+    echo "ERROR: Open WebUI did not start"
+    success=1
 fi
 
-# Wait for vLLM before signaling CloudFormation. /health needs no API key (/v1/* does).
-echo "Waiting for vLLM model loading to complete (this may take 60+ minutes)..."
-URL="http://127.0.0.1:8000/health"
-TIMEOUT=10
-MAX_RETRIES=360
-
-# Only attempt wget if the Open WebUI service start was successful
-if [ $success -eq 0 ]; then
-    for ((i=1; i<=MAX_RETRIES; i++)); do
-        wget --no-check-certificate --timeout=$TIMEOUT --tries=1 "$URL" >/dev/null 2>&1
-        if [ $? -eq 0 ]; then
-            echo "Successfully reached $URL - vLLM is ready!"
-            success=0  # Indicate success
-            break
-        fi
-        echo "Attempt $i/$MAX_RETRIES to reach $URL failed...retrying in $TIMEOUT seconds..."
-        sleep $TIMEOUT
-    done
-
-    if [ $i -gt $MAX_RETRIES ]; then
-        echo "Failed to reach $URL after $MAX_RETRIES attempts - vLLM failed to load"
-        success=1  # Indicate failure
-    fi
-else
-    echo "Skipping vLLM checks since Open WebUI failed to start."
-    success=1  # Indicate failure
-fi
-
-# Signal CloudFormation after vLLM is ready
 echo "Signaling CloudFormation with status (success=$success)"
 cfn-signal --exit-code $success --stack ${AWS::StackName} --resource Asg --region ${AWS::Region}

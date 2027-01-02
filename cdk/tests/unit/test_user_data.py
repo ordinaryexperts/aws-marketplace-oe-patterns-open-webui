@@ -257,5 +257,5 @@ def test_start_scripts_created_root_only_before_secrets_written():
 
 def test_vllm_readiness_uses_unauthenticated_health_endpoint():
     s = UD.read_text()
-    assert 'URL="http://127.0.0.1:8000/health"' in s
+    assert "wait_for http://127.0.0.1:8000/health 360" in s
     assert "8000/v1/models" not in s

@@ -124,6 +124,7 @@ def test_rendered_user_data_fits_ec2_limit_with_long_inputs():
         "CustomOpenWebuiConfigParameterArn": arn, "CustomVllmConfigParameterArn": arn,
         "HfTokenParameterArn": arn, "VllmApiKeyParameterArn": arn, "Hostname": "h" * 80, "HostedZoneName": "z" * 60,
         "ModelName": "m" * 80, "SecretArn": "arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:" + "x" * 90,
+        "AdminSecretArn": "arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:" + "a" * 90,
         "AsgAppLogGroup": "g" * 100, "AsgSystemLogGroup": "g" * 100,
     }
     rendered = re.sub(r"\$\{([^}!]+)\}", lambda m: long_values.get(m.group(1), "v" * 64), body)

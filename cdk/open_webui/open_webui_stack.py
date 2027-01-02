@@ -137,6 +137,21 @@ class OpenWebuiStack(Stack):
             password_length=64
         )
 
+        # Admin account password. Open WebUI creates the admin from it at first start
+        # (WEBUI_ADMIN_EMAIL / WEBUI_ADMIN_PASSWORD), and only while it has no users.
+        admin_secret = Secret(
+            self,
+            "Admin",
+            generate_string_key="password",
+            secret_string_template="{}",
+            password_length=32
+        )
+        admin_secret.secret_arn_param.description = (
+            "Optional: ARN of an existing Secrets Manager secret for the Open WebUI admin account: JSON with a "
+            "\"password\" key and an optional \"email\" key (default admin@<DnsRoute53HostedZoneName>). If not "
+            "specified, a secret with a generated password is created. Used only while Open WebUI has no users."
+        )
+
         asg_read_secret_policy = aws_iam.CfnRole.PolicyProperty(
             policy_document=aws_iam.PolicyDocument(
                 statements=[
@@ -146,7 +161,7 @@ class OpenWebuiStack(Stack):
                             "secretsmanager:DescribeSecret",
                             "secretsmanager:GetSecretValue"
                         ],
-                        resources=[secret.secret_arn()]
+                        resources=[secret.secret_arn(), admin_secret.secret_arn()]
                     )
                 ]
             ),
@@ -245,6 +260,7 @@ class OpenWebuiStack(Stack):
             use_data_volume = True,
             user_data_contents = user_data,
             user_data_variables={
+                "AdminSecretArn": admin_secret.secret_arn(),
                 "CustomOpenWebuiConfigParameterArn": self.custom_open_webui_config_parameter_arn_param.value_as_string,
                 "CustomVllmConfigParameterArn": self.custom_vllm_config_parameter_arn_param.value_as_string,
                 "HfTokenParameterArn": self.hf_token_parameter_arn_param.value_as_string,
@@ -310,10 +326,14 @@ class OpenWebuiStack(Stack):
             description="Instructions for getting started",
             value=Fn.sub(
                 "Access Open WebUI at https://${Hostname}. "
-                "Initial setup: 1) Create admin account at first login. "
-                "2) Navigate to Settings > Account to create an API key for aider/external tools. "
-                "For troubleshooting, check CloudWatch Logs or /var/log/vllm.log on the EC2 instance.",
+                "Sign in as admin@${HostedZoneName} (or the email key of the AdminArn secret) with the password from Secrets Manager secret ${AdminSecretArn}. "
+                "Sign-up is off: add users in Admin Panel > Users, or enable sign-up in Admin Panel > Settings > General (new users are pending until approved). "
+                "API keys: enable them in Admin Panel > Settings > General, sign in again (a key needs a sign-in in the last 5 minutes), then create one in Settings > Account. "
+                "A stack created before 1.5.0 keeps its existing admin and does not use this secret. "
+                "Troubleshooting: CloudWatch Logs, or /var/log/vllm.log on the instance.",
                 {
+                    "AdminSecretArn": admin_secret.secret_arn(),
+                    "HostedZoneName": dns.route_53_hosted_zone_name_param.value_as_string,
                     "Hostname": dns.hostname(),
                     "InstanceType": asg.instance_type_param.value_as_string,
                     "ModelName": Token.as_string(
@@ -342,7 +362,8 @@ class OpenWebuiStack(Stack):
                 "Parameters": [
                     self.model_param.logical_id,
                     self.model_override_param.logical_id,
-                    secret.secret_arn_param.logical_id
+                    secret.secret_arn_param.logical_id,
+                    admin_secret.secret_arn_param.logical_id
                 ]
             },
             {
@@ -376,6 +397,9 @@ class OpenWebuiStack(Stack):
                     },
                     secret.secret_arn_param.logical_id: {
                         "default": "Existing Secrets Manager Secret ARN"
+                    },
+                    admin_secret.secret_arn_param.logical_id: {
+                        "default": "Existing Admin Account Secrets Manager Secret ARN"
                     },
                     self.custom_open_webui_config_parameter_arn_param.logical_id: {
                         "default": "Custom Open WebUI Config SSM Parameter ARN"

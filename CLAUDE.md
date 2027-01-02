@@ -55,6 +55,7 @@ make deploy
 - `make cdk-bootstrap` - Bootstrap CDK in the AWS account
 
 ### Testing
+- `make test-unit` - Run the unit tests (`cdk/tests/unit`: stack, user data, packer script)
 - `make lint` - Run linting checks
 
 ### AMI Building
@@ -175,6 +176,9 @@ No secret value goes on a command line, into a start script or unit file, or int
 
 ### nginx and Open WebUI
 nginx (AMI, `/etc/nginx/sites-available/openwebui`) terminates the ALB's HTTPS and proxies everything to Open WebUI on `127.0.0.1:8080` (`open-webui serve --host 127.0.0.1`, `FORWARDED_ALLOW_IPS=127.0.0.1`). It must send `X-Forwarded-Proto`: from 0.14.2 Open WebUI marks auth cookies Secure and binds browser sessions only when the request scheme is https. It also adds `X-Content-Type-Options: nosniff`. vLLM (port 8000) is not behind the ALB: `/v1/*` and `/health` through the site are answered by Open WebUI.
+
+### Admin Account at First Boot
+The stack's `AdminSecret` (cdk-common `Secret` "Admin": `<stack>/admin/secret`, key `password`; or the `AdminArn` secret, optional `email` key) holds the admin password. User data writes `{email, password}` to the root-only `/opt/oe/patterns/admin.json` (email defaults to `admin@${HostedZoneName}`); `start-open-webui.sh` exports `WEBUI_ADMIN_EMAIL`/`WEBUI_ADMIN_PASSWORD` from it at each start and exits 1 if the password is empty. Open WebUI (`create_admin_user` in `utils/auth.py`, called from `main.py` lifespan) creates the admin only when the DB has no users, then upserts `ui.enable_signup=False`; signup_handler does the same after the first self-registered user. `ENABLE_SIGNUP` is a persistent config default: after the first start the DB value wins. User data fails the launch if `/api/config` still shows `onboarding`. The instance role can only read the secret (no write), so on stacks updated from 1.4.0 the new secret's password is unused. Integration tests that need the admin password run on the instance over SSM (`test/integration/test_admin.py`) and print only status codes; a bad password gets 400 from Open WebUI, not 401.
 
 ### Health Checks
 - ALB health check: `/elb-check` endpoint (nginx returns plain-text `ok`)
