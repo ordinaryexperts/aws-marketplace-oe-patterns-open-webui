@@ -24,7 +24,23 @@ ami_parameter_pattern: "AsgAmiIdv{version}"
 
 # AMI delivery option settings
 recommended_instance_type: "g6.xlarge"
-usage_instructions: "See the GitHub repository for documentation: https://github.com/ordinaryexperts/aws-marketplace-oe-patterns-open-webui"
+usage_instructions: >-
+  Run the stack, providing valid parameters. Model download and loading take
+  15-60 minutes. When the stack creation completes, open the DnsSiteUrlOutput
+  URL from the stack outputs. The stack creates the admin account for you: sign
+  in with the email admin@<DnsRoute53HostedZoneName> and the password in the
+  Secrets Manager secret <stack name>/admin/secret (Secrets Manager console >
+  the secret > Retrieve secret value; the FirstUseInstructions output names
+  it). Then change the email and password under Settings > Account. Public
+  sign-up is off: add users in Admin Panel > Users, or turn on Enable New Sign
+  Ups in Admin Panel > Settings > General, where new accounts stay pending
+  until an admin approves them. API keys for external tools are off by default:
+  turn on Enable API Keys in Admin Panel > Settings > General, sign in again
+  (creating a key needs a sign-in within the last five minutes), then create
+  one in Settings > Account > API Keys. To access the instance, find it in the
+  EC2 console and Connect using Session Manager. For more detailed
+  instructions, see the GitHub project:
+  https://github.com/ordinaryexperts/aws-marketplace-oe-patterns-open-webui
 security_groups:
   - IpProtocol: "tcp"
     FromPort: 443
@@ -197,9 +213,12 @@ delivery_option:
 
     3. Access Open WebUI at https://your-hostname
 
-    4. Create your admin account on first login
+    4. Sign in as admin@<your hosted zone> with the password in the Secrets
+       Manager secret <stack name>/admin/secret. The stack creates this admin
+       account at first boot; public sign-up is off.
 
-    5. Generate API keys in Settings > Account for external tools
+    5. For external tools, turn on Enable API Keys in Admin Panel > Settings >
+       General, sign in again, then create a key in Settings > Account
 
     USING WITH AGENTIC CODING TOOLS (opencode, aider, etc.)
 
