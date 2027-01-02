@@ -1,5 +1,24 @@
 # Unreleased
 
+Security update: vLLM 0.36.0, and fixed versions of several Open WebUI dependencies.
+
+* Upgrading to vLLM 0.36.0 (from 0.20.0)
+  * Fixes every vLLM security advisory published for 0.20.0 through 0.35.x, including a critical OpenAI API authentication bypass (GHSA-94f4-hr76-p5j6, fixed in 0.22.0), a `--root-path` authentication bypass (GHSA-gjxg-fg82-xghr, 0.35.0) and remote code execution through `code_revision` (GHSA-h3rc-6mm3-gc2m, 0.31.0). The 1.4.0 AMI scan listed 27 findings in vLLM 0.20.0; 0.36.0 fixes all of them.
+  * Check your custom vLLM args (`CustomVllmConfigParameterArn`) against the vLLM release notes for 0.21 to 0.36. Notable changes: `--log-config-file` was removed (0.35.0; use `VLLM_LOGGING_CONFIG_PATH` or `--logging-config`); the default `--block-size` is 64 instead of 16 (0.34.0); `max_tokens` is now an upper bound rather than a reservation (0.32.0); vLLM's own CORS default changed from `*` to none (0.32.0; Open WebUI calls vLLM from the server, so this pattern is not affected); per-request `mm_processor_kwargs` need `--trust-request-mm-kwargs` (0.31.0). Mamba1/Jamba, DBRX, TeleChat, TeleFLM and Keye-VL models are no longer supported.
+  * vLLM 0.34.0 defaults `--gpu-memory-utilization` to 1.0. The pattern still passes 0.95, so memory use is unchanged; vLLM logs a warning about it.
+  * The vLLM PyPI wheel is now built with CUDA 13.2. It runs on the AMI's NVIDIA 580 driver (CUDA 13.0) through CUDA minor version compatibility, with PyTorch 2.14's CUDA 13.0 runtime. The driver is unchanged.
+* vLLM now has its own Python environment, `/opt/vllm-venv`; Open WebUI stays in `/opt/open-webui-venv`. Open WebUI pins exact versions of packages that vLLM also uses, and with both in one environment pip left one of them with conflicting versions (in 1.4.0, xgrammar required transformers < 5 next to transformers 5.5.4). Each environment now has consistent requirements. If you run vLLM commands on the instance yourself, use `/opt/vllm-venv/bin/vllm`.
+* Open WebUI 0.14.3 is unchanged, but the AMI installs newer versions of five packages it pins, to fix vulnerabilities the 1.4.0 AMI scan found: cryptography 48.0.1 -> 51.0.1 (CVE-2026-69247, CVE-2026-69248, CVE-2026-69249), pyarrow 20.0.0 -> 27.0.0 (CVE-2026-25087, CVE-2026-111497), transformers 5.5.4 -> 5.27.1 (CVE-2026-9856, CVE-2026-145808), pypdf 6.21.4 -> 7.4.2 (CVE-2026-150312) and fsspec 2025.3.0 -> 2026.9.0 (CVE-2026-104851, with datasets 4.0.0 -> 5.2.0, which capped fsspec). Document upload (PDF text extraction and embeddings) is tested with these versions. Open WebUI's torch is now pinned to vLLM's torch (2.14.0, CUDA 13.0 runtime).
+* Fix: with `Model` set to `openai/gpt-oss-20b`, vLLM did not start, so the stack failed to create. The pattern passed `--tool-call-parser gpt_oss`, a name vLLM has never had; gpt-oss's parser is `openai`. Affected 1.1.0 through 1.4.0.
+* vLLM's startup line listing non-default arguments moved to the `vllm.entrypoints.common.startup` logger in vLLM 0.33. `/etc/vllm/logging.json` now turns off that logger, so custom vLLM arg values still never reach `/var/log/vllm.log` or CloudWatch Logs; the CloudWatch agent also still drops the line. The log format now matches vLLM 0.36's default, which adds the process name and PID to each line. If you set your own `VLLM_LOGGING_CONFIG_PATH`, raise `vllm.entrypoints.common.startup` to `WARNING`.
+* AMI: Ubuntu 24.04 (with current updates), the NVIDIA 580 driver, CUDA 13.0.2, cuDNN 9.13.0, the static FFmpeg 9.1 build and Open WebUI 0.14.3 are unchanged. The build still removes system pip, the venv module's bundled wheels and the unused collectd libraries, and fails if they return.
+* Internal: new integration tests for tool calling with the default parser, vLLM API key enforcement, the key staying out of the process list, the two Python environments, and PDF upload through Open WebUI. `make test-unit` runs the unit tests. docker-compose passes `TEST_STACK_NAME`, `TEST_BASE_URL` and `OPENWEBUI_API_KEY` to the integration tests.
+* Bump versioned AMI parameter to `AsgAmiIdv150`. Updating the stack replaces the instance.
+
+Upgrading:
+
+* If you supply your own AMI through `AsgAmiIdv150`, it must be built from this release's packer script: user data starts vLLM from `/opt/vllm-venv`.
+
 # 1.4.0
 
 Security update: Open WebUI 0.14.3, and a new optional vLLM API key parameter.

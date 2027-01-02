@@ -1,6 +1,8 @@
 import re, subprocess
 from pathlib import Path
 
+import pytest
+
 UD = Path(__file__).resolve().parents[2] / "open_webui" / "user_data.sh"
 # Static files (systemd units, logrotate, vLLM logging config) are baked into the AMI.
 APPINSTALL = Path(__file__).resolve().parents[3] / "packer" / "ubuntu_2404_appinstall.sh"
@@ -87,6 +89,26 @@ def test_tool_parser_case_matches_expected_models():
         script = case_block.replace("${ModelName}", model) + '\necho "$TOOL_CALL_ARGS"'
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
         assert "hermes" not in r.stdout, f"expected no hermes parser for {model}, got: {r.stdout!r}"
+
+
+# Names registered in vLLM 0.36.0 vllm/tool_parsers/__init__.py. vLLM refuses to start with an
+# unknown --tool-call-parser; gpt-oss's parser is "openai" (there has never been a "gpt_oss").
+VLLM_TOOL_PARSERS = {"hermes", "phi4_mini_json", "openai"}
+
+
+@pytest.mark.parametrize("model,parser", [
+    ("Qwen/Qwen3-8B", "hermes"),
+    ("Qwen/Qwen3-Coder-30B-A3B-Instruct", "hermes"),
+    ("nvidia/OpenReasoning-Nemotron-32B", "hermes"),
+    ("microsoft/Phi-4-mini-reasoning", "phi4_mini_json"),
+    ("openai/gpt-oss-20b", "openai"),
+])
+def test_tool_parser_per_dropdown_model(model, parser):
+    m = re.search(r'case "\$\{ModelName\}" in.*?\nesac', UD.read_text(), re.S)
+    script = m.group(0).replace("${ModelName}", model) + '\necho "$TOOL_CALL_ARGS"'
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert r.stdout.split() == ["--enable-auto-tool-choice", "--tool-call-parser", parser]
+    assert parser in VLLM_TOOL_PARSERS
 
 
 def test_user_data_is_valid_bash_after_substitution():
@@ -200,15 +222,21 @@ def test_vllm_service_uses_logging_config():
 def test_vllm_logging_config_matches_vllm_default_except_arg_dump():
     cfg = _vllm_logging_config()
     assert cfg["version"] == 1 and cfg["disable_existing_loggers"] is False
-    # vLLM 0.20.0 DEFAULT_LOGGING_CONFIG (vllm/logger.py), non-color variant, empty prefix
+    # vLLM 0.36.0 DEFAULT_LOGGING_CONFIG (vllm/logger.py), non-color variant, empty prefix
     assert cfg["formatters"]["vllm"] == {
-        "class": "vllm.logging_utils.NewLineFormatter",
+        "()": "vllm.logging_utils.NewLineFormatter",
         "datefmt": "%m-%d %H:%M:%S",
-        "format": "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s",
+        "format": "(%(vllm_process_name)s pid=%(process)d) %(levelname)s %(asctime)s "
+                  "[%(fileinfo)s:%(lineno)d] %(message)s",
+        "log_level": "INFO",
     }
     assert cfg["handlers"]["vllm"]["stream"] == "ext://sys.stdout"
     assert cfg["loggers"]["vllm"] == {"handlers": ["vllm"], "level": "INFO", "propagate": False}
-    assert cfg["loggers"]["vllm.entrypoints.utils"]["level"] == "WARNING"
+    # vllm.entrypoints.common.startup logs "non-default args" (log_non_default_args) in 0.36.0
+    assert cfg["loggers"]["vllm.entrypoints.common.startup"]["level"] == "WARNING"
+
+
+STARTUP_LOGGER = "vllm.entrypoints.common.startup"
 
 
 def test_vllm_logging_config_drops_non_default_args_line_only():
@@ -220,15 +248,15 @@ def test_vllm_logging_config_drops_non_default_args_line_only():
     cfg["handlers"]["vllm"]["stream"] = buf
     logging.config.dictConfig(cfg)
     try:
-        logging.getLogger("vllm.entrypoints.utils").info("non-default args: %s", {"api_key": [CANARY]})
-        logging.getLogger("vllm.entrypoints.utils").warning("utils warning still shown")
-        logging.getLogger("vllm.entrypoints.openai.api_server").info("vLLM API server version 0.20.0")
+        logging.getLogger(STARTUP_LOGGER).info("non-default args: %s", {"api_key": [CANARY]})
+        logging.getLogger(STARTUP_LOGGER).warning("utils warning still shown")
+        logging.getLogger("vllm.entrypoints.openai.api_server").info("vLLM API server version 0.36.0")
         out = buf.getvalue()
         assert CANARY not in out and "non-default args" not in out
         assert "utils warning still shown" in out
-        assert "vLLM API server version 0.20.0" in out
+        assert "vLLM API server version 0.36.0" in out
     finally:
-        for name in ("vllm", "vllm.entrypoints.utils"):
+        for name in ("vllm", STARTUP_LOGGER):
             lg = logging.getLogger(name)
             lg.handlers.clear(); lg.setLevel(logging.NOTSET); lg.propagate = True
 

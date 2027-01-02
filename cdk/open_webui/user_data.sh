@@ -105,7 +105,7 @@ case "${ModelName}" in
         TOOL_CALL_ARGS="--enable-auto-tool-choice --tool-call-parser phi4_mini_json"
         ;;
     openai/gpt-oss-*)
-        TOOL_CALL_ARGS="--enable-auto-tool-choice --tool-call-parser gpt_oss"
+        TOOL_CALL_ARGS="--enable-auto-tool-choice --tool-call-parser openai"
         ;;
     *)
         TOOL_CALL_ARGS=""
@@ -128,7 +128,7 @@ install -m 700 /dev/null /root/start-vllm.sh
 cat <<EOF > /root/start-vllm.sh
 #!/bin/bash
 
-source /opt/open-webui-venv/bin/activate || { echo "Failed to activate venv '/opt/open-webui-venv'"; exit 1; }
+source /opt/vllm-venv/bin/activate || { echo "Failed to activate venv '/opt/vllm-venv'"; exit 1; }
 
 if ! command -v vllm &> /dev/null; then
     echo "vllm not found. Make sure it is installed in the venv."

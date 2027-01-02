@@ -224,7 +224,7 @@ To make a fresh deploy work for OpenAI-compatible coding agents out of the box, 
 |---|---|---|
 | `Qwen/*`, any name containing `qwen3`, `nvidia/OpenReasoning-Nemotron-*` | `hermes` | 32768 |
 | `microsoft/Phi-4-mini-*` | `phi4_mini_json` | 32768 |
-| `openai/gpt-oss-*` | `gpt_oss` | 32768 |
+| `openai/gpt-oss-*` | `openai` | 32768 |
 | `microsoft/phi-4` | (none) | 16384 |
 | `zai-org/GLM-4-9B-0414` | (none — no validated 0414 parser) | 32768 |
 
@@ -308,7 +308,7 @@ See the [vLLM documentation](https://docs.vllm.ai/en/latest/serving/openai_compa
 - For a Hugging Face token, use the `HfTokenParameterArn` parameter rather than `--hf-token`. The token then reaches vLLM through a root-only env file and never appears on the command line.
 - For a vLLM API key, use the `VllmApiKeyParameterArn` parameter rather than `--api-key` (see [vLLM API Key](#vllm-api-key)).
 - `--api-key` in the custom args still works, for stacks set up before 1.4.0. At boot, the pattern moves a single `--api-key <key>` (or `--api-key=<key>`) out of the custom args into `VLLM_API_KEY` in the root-only `/root/vllm.env`, so the key is not on the vLLM command line or in `/root/start-vllm.sh`. The other custom args are then re-quoted for the start script, so shell syntax such as `$VAR` in them is no longer expanded. Several keys after one `--api-key`, or more than one `--api-key`, can't be moved to the environment variable: they stay on the command line, visible in `ps`, and user data logs a warning. If `VllmApiKeyParameterArn` is also set, its key wins.
-- The pattern does not log custom arg values: user data logs only how many words there are, and vLLM's startup dump of non-default args is turned off (`/etc/vllm/logging.json` in the AMI, set through `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`). The CloudWatch agent also drops that line from `vllm.log`. If you set your own `VLLM_LOGGING_CONFIG_PATH`, keep the `vllm.entrypoints.utils` logger at `WARNING` or higher.
+- The pattern does not log custom arg values: user data logs only how many words there are, and vLLM's startup dump of non-default args is turned off (`/etc/vllm/logging.json` in the AMI, set through `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`). The CloudWatch agent also drops that line from `vllm.log`. If you set your own `VLLM_LOGGING_CONFIG_PATH`, keep the `vllm.entrypoints.common.startup` logger at `WARNING` or higher.
 - Other custom args are on the vLLM command line, so local users on the instance can see them in the process list (`ps`), and they're in the root-only `/root/start-vllm.sh`. Don't put other secrets in them.
 - Releases before 1.3.1 logged custom arg values to CloudWatch Logs. See the 1.3.1 entry in `CHANGELOG.md` for remediation.
 

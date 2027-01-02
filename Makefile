@@ -5,6 +5,7 @@ help:
 	@echo "Available targets:"
 	@echo "  update-common           - Download common.mk from utilities repository"
 	@echo "  clean-cdk               - Clean CDK output directory (fixes permission issues)"
+	@echo "  test-unit               - Run the CDK and packer script unit tests"
 	@echo "  test-integration-models - Run integration tests for model compatibility"
 	@echo "  deploy                  - Deploy the CDK stack to AWS"
 	@echo ""
@@ -21,6 +22,9 @@ help:
 update-common:
 	wget -O common.mk https://raw.githubusercontent.com/ordinaryexperts/aws-marketplace-utilities/main/common.mk
 
+test-unit: build
+	docker compose run -w /code/cdk --rm devenv pytest tests/unit -v
+
 # Open WebUI specific integration test target for model testing
 test-integration-models: build
 	docker compose run -w /code/test/integration --rm devenv pytest test_models.py -v
@@ -30,7 +34,7 @@ deploy: build clean-cdk
 	--require-approval never \
 	--parameters AlbCertificateArn=arn:aws:acm:us-east-1:992593896645:certificate/943928d7-bfce-469c-b1bf-11561024580e \
 	--parameters AlbIngressCidr=0.0.0.0/0 \
-	--parameters AsgAmiIdv140=ami-04b253a5f8501bfd3 \
+	--parameters AsgAmiIdv150=ami-0b8fc7961ed739adf \
 	--parameters AsgReprovisionString=20260709.1 \
 	--parameters AsgInstanceType=g6.xlarge \
 	--parameters Model=Qwen/Qwen3-8B \
