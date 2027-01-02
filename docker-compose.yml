@@ -12,7 +12,10 @@ services:
       - AWS_REGION
       - AWS_SECRET_ACCESS_KEY
       - AWS_SESSION_TOKEN
+      - OPENWEBUI_API_KEY
       - TEMPLATE_VERSION
+      - TEST_BASE_URL
+      - TEST_STACK_NAME
       - USER
   ami:
     build: ./packer

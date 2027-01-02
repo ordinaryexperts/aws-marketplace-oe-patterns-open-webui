@@ -48,6 +48,25 @@ curl -H "Authorization: Bearer $OPENAI_API_KEY" \
   https://your-deployment-url/api/models
 ```
 
+## First Login
+
+The stack creates the Open WebUI admin account when the instance first boots, before the site is reachable, so no visitor can claim it. Open WebUI's own create-admin screen is never shown.
+
+- **Email:** `admin@<DnsRoute53HostedZoneName>`, for example `admin@example.com`.
+- **Password:** the `password` key of the Secrets Manager secret `<stack name>/admin/secret`. In the console: Secrets Manager > the secret > Retrieve secret value. With the CLI: `aws secretsmanager get-secret-value --secret-id <stack name>/admin/secret --query SecretString --output text`. The `FirstUseInstructions` stack output names the secret.
+- **Your own secret (optional):** set the `AdminArn` parameter to the ARN of an existing secret whose value is JSON with a `password` key and, optionally, an `email` key for the admin's email. The instance role can read it only if it's encrypted with the AWS managed key (`aws/secretsmanager`).
+
+After you sign in, change the email and password under Settings > Account. Open WebUI doesn't update the secret, and it reads the secret only to create the admin while it has no users: after that, changing the secret has no effect. Deleting the stack deletes the secret, but keeps a snapshot of the data volume. If you might restore that data, sign in with a password you've recorded elsewhere.
+
+If the instance can't read a password from the secret, Open WebUI doesn't start and the instance reports a failed launch, instead of serving a site where the first visitor would become admin. The launch also fails if Open WebUI comes up without any user.
+
+**Sign-up is off.** Once the admin exists, Open WebUI turns public sign-up off. To give other people access, either:
+
+- add them yourself in Admin Panel > Users (the **+** button), or
+- turn on **Enable New Sign Ups** in Admin Panel > Settings > General. New accounts then get the **Default User Role** set on the same page, which is `pending`: they can't use the site until an admin approves them in Admin Panel > Users.
+
+**Stacks created before 1.5.0:** updating the stack keeps your admin account, users, chats and API keys. The update creates the `<stack name>/admin/secret` secret too, but Open WebUI already has users, so it doesn't use it: keep signing in as before. Sign-up stays as it was. Open WebUI turned it off when the first account was created, unless an admin has turned it on since.
+
 ## Using OpenAI-Compatible Coding Agents
 
 The deployment exposes two API base paths:
@@ -57,8 +76,11 @@ The deployment exposes two API base paths:
 
 ### Get an API key
 
-1. Sign up the first user in Open WebUI (becomes admin)
-2. Settings → Account → API Keys → create a key (copy it; you can only see it once)
+API keys are off by default.
+
+1. As the admin, turn on **Enable API Keys** in Admin Panel → Settings → General. Other users also need the API Keys permission (Admin Panel → Users → Groups → Default permissions).
+2. Sign out and in again. Open WebUI 0.14.2 and later let you create a key only within five minutes of signing in, or of confirming your password when it asks.
+3. Settings → Account → API Keys → create a key (copy it; you can only see it once)
 
 ### opencode (https://opencode.ai)
 
@@ -224,7 +246,7 @@ To make a fresh deploy work for OpenAI-compatible coding agents out of the box, 
 |---|---|---|
 | `Qwen/*`, any name containing `qwen3`, `nvidia/OpenReasoning-Nemotron-*` | `hermes` | 32768 |
 | `microsoft/Phi-4-mini-*` | `phi4_mini_json` | 32768 |
-| `openai/gpt-oss-*` | `gpt_oss` | 32768 |
+| `openai/gpt-oss-*` | `openai` | 32768 |
 | `microsoft/phi-4` | (none) | 16384 |
 | `zai-org/GLM-4-9B-0414` | (none — no validated 0414 parser) | 32768 |
 
@@ -261,7 +283,6 @@ aws ssm put-parameter \
   --name "/oe-patterns/open-webui/${USER}/openwebui-config" \
   --type "SecureString" \
   --value "WEBUI_NAME='My Custom Instance'
-ENABLE_SIGNUP=false
 DEFAULT_USER_ROLE=pending"
 ```
 
@@ -308,7 +329,7 @@ See the [vLLM documentation](https://docs.vllm.ai/en/latest/serving/openai_compa
 - For a Hugging Face token, use the `HfTokenParameterArn` parameter rather than `--hf-token`. The token then reaches vLLM through a root-only env file and never appears on the command line.
 - For a vLLM API key, use the `VllmApiKeyParameterArn` parameter rather than `--api-key` (see [vLLM API Key](#vllm-api-key)).
 - `--api-key` in the custom args still works, for stacks set up before 1.4.0. At boot, the pattern moves a single `--api-key <key>` (or `--api-key=<key>`) out of the custom args into `VLLM_API_KEY` in the root-only `/root/vllm.env`, so the key is not on the vLLM command line or in `/root/start-vllm.sh`. The other custom args are then re-quoted for the start script, so shell syntax such as `$VAR` in them is no longer expanded. Several keys after one `--api-key`, or more than one `--api-key`, can't be moved to the environment variable: they stay on the command line, visible in `ps`, and user data logs a warning. If `VllmApiKeyParameterArn` is also set, its key wins.
-- The pattern does not log custom arg values: user data logs only how many words there are, and vLLM's startup dump of non-default args is turned off (`/etc/vllm/logging.json` in the AMI, set through `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`). The CloudWatch agent also drops that line from `vllm.log`. If you set your own `VLLM_LOGGING_CONFIG_PATH`, keep the `vllm.entrypoints.utils` logger at `WARNING` or higher.
+- The pattern does not log custom arg values: user data logs only how many words there are, and vLLM's startup dump of non-default args is turned off (`/etc/vllm/logging.json` in the AMI, set through `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`). The CloudWatch agent also drops that line from `vllm.log`. If you set your own `VLLM_LOGGING_CONFIG_PATH`, keep the `vllm.entrypoints.common.startup` logger at `WARNING` or higher.
 - Other custom args are on the vLLM command line, so local users on the instance can see them in the process list (`ps`), and they're in the root-only `/root/start-vllm.sh`. Don't put other secrets in them.
 - Releases before 1.3.1 logged custom arg values to CloudWatch Logs. See the 1.3.1 entry in `CHANGELOG.md` for remediation.
 
@@ -325,13 +346,13 @@ Common options include:
 - `WEBUI_URL='https://ai.example.com'` - Custom URL
 
 **Authentication:**
-- `ENABLE_SIGNUP=false` - Disable new user registration
-- `DEFAULT_USER_ROLE=pending` - Set default role for new users (admin/user/pending)
+- `ENABLE_SIGNUP=false` - Disable new user registration (already the default; see [First Login](#first-login))
+- `DEFAULT_USER_ROLE=pending` - Set default role for new users (user/pending)
 - `ENABLE_LOGIN_FORM=false` - Disable login form (SSO only)
 
 **Security:**
 - `WEBUI_SECRET_KEY='your-secret-key'` - Custom secret key for sessions
-- `ENABLE_API_KEY=true` - Enable API key authentication
+- `ENABLE_API_KEYS=true` - Enable API keys
 
 **Storage:**
 - `DATA_DIR=/data` - Data directory (should remain /data for persistence)
@@ -352,9 +373,8 @@ aws ssm put-parameter \
   --name "/oe-patterns/open-webui/prod/openwebui-config" \
   --type "SecureString" \
   --value "WEBUI_NAME='Production AI Assistant'
-ENABLE_SIGNUP=false
 DEFAULT_USER_ROLE=pending
-ENABLE_API_KEY=true"
+ENABLE_API_KEYS=true"
 ```
 
 ### Updating Configuration
@@ -395,7 +415,7 @@ You can also check the CloudWatch Logs for the instance to see the configuration
 
 ## Secret Management
 
-This pattern uses AWS Secrets Manager to securely manage system-generated secrets, specifically the `WEBUI_SECRET_KEY` required for Open WebUI authentication.
+This pattern uses AWS Secrets Manager to securely manage system-generated secrets: the `WEBUI_SECRET_KEY` required for Open WebUI authentication, and the admin account's initial password.
 
 ### What is Managed
 
@@ -404,6 +424,10 @@ This pattern uses AWS Secrets Manager to securely manage system-generated secret
   - Generated automatically on first deployment
   - Persists across stack updates and instance replacements
   - Required for maintaining user sessions across Open WebUI updates
+
+- Admin password - the `password` key of `<stack name>/admin/secret` (or the `AdminArn` secret), generated when the stack is created (32 letters and digits)
+  - Open WebUI creates the admin account from it at first start, and only while it has no users (see [First Login](#first-login))
+  - The instance copies it to the root-only `/opt/oe/patterns/admin.json` and passes it to Open WebUI as `WEBUI_ADMIN_PASSWORD` when the service starts. It is never logged.
 
 **User-Provided Secrets (SSM Parameter Store):**
 - The vLLM API key, in the SSM SecureString named by `VllmApiKeyParameterArn` (see [vLLM API Key](#vllm-api-key)), and the Hugging Face token, in the one named by `HfTokenParameterArn`

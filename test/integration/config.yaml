@@ -58,5 +58,5 @@ aider:
 # Open WebUI API Configuration
 # These can be overridden via environment variables: OPENWEBUI_API_KEY
 api:
-  key: ""  # set OPENWEBUI_API_KEY (Settings > Account > API Keys)
+  key: ""  # set OPENWEBUI_API_KEY (enable API keys in Admin Panel > Settings > General, then Settings > Account > API Keys)
   base_path: "/api"  # Open WebUI API base path

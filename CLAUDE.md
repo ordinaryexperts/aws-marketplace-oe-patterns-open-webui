@@ -55,6 +55,7 @@ make deploy
 - `make cdk-bootstrap` - Bootstrap CDK in the AWS account
 
 ### Testing
+- `make test-unit` - Run the unit tests (`cdk/tests/unit`: stack, user data, packer script)
 - `make lint` - Run linting checks
 
 ### AMI Building
@@ -155,8 +156,11 @@ nginx proxies HTTPS traffic from the ALB to Open WebUI.
 ### Singleton Pattern
 The ASG is configured as a singleton (`singleton=True`), meaning it maintains exactly one instance. This simplifies the architecture but means the service is not highly available during instance replacements.
 
+### Two Python venvs
+vLLM is in `/opt/vllm-venv` (`vllm.service` PATH, `start-vllm.sh`) and Open WebUI in `/opt/open-webui-venv`. Open WebUI pins exact versions of packages vLLM also needs (fastapi, transformers, ...), so in one venv pip left one of them broken. The Open WebUI venv's torch is pinned to the vLLM venv's torch (CUDA 13.0 runtime, matching the 580 driver). `OPEN_WEBUI_OVERRIDES` in the packer script installs newer versions of some Open WebUI pins that have fixed CVEs; `pip check` may report only those. Drop an override once Open WebUI's pin reaches it. The vLLM PyPI wheel from 0.35 is built with CUDA 13.2 and runs on torch's 13.0 runtime and the 580 driver through CUDA minor version compatibility; the build loads vLLM's kernels to catch a mismatch.
+
 ### Tool-Call Parser Matching
-The `case` statement in `user_data.sh` that selects vLLM's `--tool-call-parser` matches `Qwen/*` as well as any model name containing `qwen3` (pattern `*[Qq]wen3*`), so a fine-tuned model like `org/my-qwen3-8b` supplied via `ModelOverride` still gets the `hermes` parser.
+The `case` statement in `user_data.sh` that selects vLLM's `--tool-call-parser` matches `Qwen/*` as well as any model name containing `qwen3` (pattern `*[Qq]wen3*`), so a fine-tuned model like `org/my-qwen3-8b` supplied via `ModelOverride` still gets the `hermes` parser. vLLM refuses to start with an unknown parser name; gpt-oss's parser is `openai` (1.1.0 to 1.4.0 passed `gpt_oss`, which vLLM never had).
 
 ### Conditional SSM-Read IAM Policies
 The four conditional IAM policies that let the instance role read optional SSM parameters (`CustomOpenWebuiConfigParameterArn`, `CustomVllmConfigParameterArn`, `HfTokenParameterArn`, `VllmApiKeyParameterArn`) are passed into the `Asg` construct via `additional_iam_role_policies` as `Fn.condition_if(...)` (`Fn::If`) entries, rather than applied afterward as positional `Policies.N` property overrides on the synthesized role.
@@ -168,7 +172,7 @@ EC2 rejects user data over 16384 bytes, counted after CloudFormation substitutes
 The AMI installs the NVIDIA driver from Ubuntu's archive (`linux-modules-nvidia-580-open-aws`, `nvidia-headless-no-dkms-580-open`, `nvidia-utils-580`): precompiled modules that track the `linux-aws` kernel. It installs only `cuda-toolkit-13-0` from NVIDIA's local installer, never the `cuda` metapackage, which pulls NVIDIA's DKMS driver; 580.95.05 doesn't compile on the 7.0 kernel. `/etc/apt/preferences.d/nvidia-driver-from-ubuntu` pins NVIDIA's same-named driver packages to -1. The end of the packer script fails the build if the boot kernel's module version differs from `libnvidia-compute-580`.
 
 ### Secrets Never Reach Logs
-`cloud-init-output.log`, `/var/log/vllm.log` and the other agent-shipped files go to CloudWatch Logs, so never print secret values in user data (no `set -x`; custom vLLM args are logged only as a word count). vLLM's startup `non-default args: {...}` dump (logger `vllm.entrypoints.utils`) is turned off by `/etc/vllm/logging.json` (baked into the AMI; `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`), and the CloudWatch agent config in the packer script also excludes that line from `vllm.log`. Re-check both when bumping vLLM. Secret files (`/opt/oe/patterns/secrets.json`, `/root/vllm.env`, `/run/oe-patterns/*.env`) are root-only, and `/root/start-*.sh` are root-only too.
+`cloud-init-output.log`, `/var/log/vllm.log` and the other agent-shipped files go to CloudWatch Logs, so never print secret values in user data (no `set -x`; custom vLLM args are logged only as a word count). vLLM's startup `non-default args: {...}` dump (logger `vllm.entrypoints.common.startup` since vLLM 0.33; it has moved before) is turned off by `/etc/vllm/logging.json` (baked into the AMI; `VLLM_LOGGING_CONFIG_PATH` in `vllm.service`), and the CloudWatch agent config in the packer script also excludes that line from `vllm.log`. Re-check both when bumping vLLM. Secret files (`/opt/oe/patterns/secrets.json`, `/root/vllm.env`, `/run/oe-patterns/*.env`) are root-only, and `/root/start-*.sh` are root-only too.
 
 ### vLLM API Key Path
 No secret value goes on a command line, into a start script or unit file, or into user data. The vLLM API key (`VllmApiKeyParameterArn`) is fetched by `/usr/local/sbin/oe-vllm-api-key write VAR FILE`, the `ExecStartPre` of `vllm.service` (fails closed) and `open-webui.service` (`-` prefix, non-fatal); user data only writes the ARN to `/etc/oe/vllm-api-key-parameter-arn`. A legacy `--api-key` in custom vLLM args is moved at boot by `oe-vllm-api-key split-args` into `/root/vllm.env`. `vllm.service` loads `/root/vllm.env` then `/run/oe-patterns/vllm-api-key.env`, so the parameter wins. `start-open-webui.sh` reads `WEBUI_SECRET_KEY` from `secrets.json` at start. Open WebUI persists its connection key in its DB at first start (`Config.seed_defaults`), so `OPENAI_API_KEY` only matters on a fresh data volume. For the leak check, pass `--extra-env '/root/vllm.env' --extra-env '/run/oe-patterns/*.env'`.
@@ -176,9 +180,12 @@ No secret value goes on a command line, into a start script or unit file, or int
 ### nginx and Open WebUI
 nginx (AMI, `/etc/nginx/sites-available/openwebui`) terminates the ALB's HTTPS and proxies everything to Open WebUI on `127.0.0.1:8080` (`open-webui serve --host 127.0.0.1`, `FORWARDED_ALLOW_IPS=127.0.0.1`). It must send `X-Forwarded-Proto`: from 0.14.2 Open WebUI marks auth cookies Secure and binds browser sessions only when the request scheme is https. It also adds `X-Content-Type-Options: nosniff`. vLLM (port 8000) is not behind the ALB: `/v1/*` and `/health` through the site are answered by Open WebUI.
 
+### Admin Account at First Boot
+The stack's `AdminSecret` (cdk-common `Secret` "Admin": `<stack>/admin/secret`, key `password`; or the `AdminArn` secret, optional `email` key) holds the admin password. User data writes `{email, password}` to the root-only `/opt/oe/patterns/admin.json` (email defaults to `admin@${HostedZoneName}`); `start-open-webui.sh` exports `WEBUI_ADMIN_EMAIL`/`WEBUI_ADMIN_PASSWORD` from it at each start and exits 1 if the password is empty. Open WebUI (`create_admin_user` in `utils/auth.py`, called from `main.py` lifespan) creates the admin only when the DB has no users, then upserts `ui.enable_signup=False`; signup_handler does the same after the first self-registered user. `ENABLE_SIGNUP` is a persistent config default: after the first start the DB value wins. User data fails the launch if `/api/config` still shows `onboarding`. The instance role can only read the secret (no write), so on stacks updated from 1.4.0 the new secret's password is unused. Integration tests that need the admin password run on the instance over SSM (`test/integration/test_admin.py`) and print only status codes; a bad password gets 400 from Open WebUI, not 401.
+
 ### Health Checks
 - ALB health check: `/elb-check` endpoint (nginx returns plain-text `ok`)
-- Integration tests (`test/integration`): the vLLM checks run on the instance over SSM Run Command; `test_vllm_not_exposed_publicly` asserts vLLM's API is not reachable through the ALB. Authenticated tests need `OPENWEBUI_API_KEY`; API keys are off by default (Admin Settings > General > Enable API Keys), and from 0.14.2 creating one needs a sign-in within the last five minutes.
+- Integration tests (`test/integration`): the vLLM checks run on the instance over SSM Run Command; `test_vllm_not_exposed_publicly` asserts vLLM's API is not reachable through the ALB. `test_vllm.py` checks tool calling with the default parser, API key enforcement (401 without or with a wrong key) and that the key is in no process command line; `test_documents.py` uploads a PDF through the Open WebUI API (pypdf extraction and embedding). Run all with `make test-integration-all` (`TEST_STACK_NAME`, `TEST_BASE_URL`, `OPENWEBUI_API_KEY`). Authenticated tests need `OPENWEBUI_API_KEY`; API keys are off by default (Admin Settings > General > Enable API Keys), and from 0.14.2 creating one needs a sign-in within the last five minutes.
 - Instance readiness: User data script waits for both Open WebUI and vLLM (`/health`, which needs no API key) to respond before signaling success
 
 ## Git Workflow
