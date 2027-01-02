@@ -27,7 +27,7 @@ else:
     except:
         template_version = "CICD"
 
-AMI_ID="ami-0b8fc7961ed739adf" # ordinary-experts-patterns-open-webui-1.5.0-dev-20270101-1012 (dev AMI)
+AMI_ID="ami-0dce1ace61c0109ed" # ordinary-experts-patterns-open-webui-1.5.0-20270102-0137
 NEXT_RELEASE_PREFIX="v150"
 
 class OpenWebuiStack(Stack):

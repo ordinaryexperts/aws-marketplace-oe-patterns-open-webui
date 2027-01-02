@@ -1,5 +1,7 @@
 # Unreleased
 
+# 1.5.0
+
 Security update: the stack now creates the Open WebUI admin account at first boot, so the first visitor can no longer take over a new site; vLLM 0.36.0; and fixed versions of several Open WebUI dependencies.
 
 * **Security:** a new stack no longer lets the first visitor take over the site. Before, Open WebUI started with no user and sign-up on, and whoever signed up first became the admin. Now the admin account is created when the instance first boots, before the site is reachable:
